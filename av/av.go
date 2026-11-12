@@ -223,9 +223,6 @@ func lowLatency(cfg Config) map[string]string {
 		}
 	case "videotoolbox":
 		o["realtime"], o["prio_speed"] = "1", "1"
-		if Family(cfg.Encoder) == "videotoolbox" && cfg.Encoder != "prores_videotoolbox" {
-			o["constant_bit_rate"] = "1"
-		}
 	}
 	for k, v := range cfg.Options {
 		o[k] = v
