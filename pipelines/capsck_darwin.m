@@ -1,6 +1,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include "capsck_darwin.h"
 
 // CapSCKStream keeps the newest frame and redelivers it on SCStream idle
@@ -77,6 +78,25 @@ static void cap_sck_err(char *errbuf, int errlen, NSString *fmt, ...) {
     va_end(ap);
     snprintf(errbuf, errlen, "%s", [s UTF8String]);
     [s release];
+}
+
+
+void cap_cg_display_colors(uint32_t displayID, int *primaries, int *trc) {
+    // Defaults: BT.709 primaries and transfer.
+    *primaries = 1;
+    *trc = 1;
+    CGColorSpaceRef cs = CGDisplayCopyColorSpace(displayID);
+    if (!cs)
+        return;
+    CFStringRef name = CGColorSpaceCopyName(cs);
+    // Display P3 variants carry P3 primaries with the sRGB transfer.
+    if (name && CFStringFind(name, CFSTR("P3"), 0).location != kCFNotFound) {
+        *primaries = 12; // AVCOL_PRI_SMPTE432 (P3 D65)
+        *trc = 13;       // AVCOL_TRC_IEC61966_2_1 (sRGB)
+    }
+    if (name)
+        CFRelease(name);
+    CFRelease(cs);
 }
 
 void *cap_sck_start(uint32_t displayID, int w, int h, int fps, char *errbuf, int errlen) {

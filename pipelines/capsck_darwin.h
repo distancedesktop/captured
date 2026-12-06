@@ -18,6 +18,10 @@ int cap_sck_next(void *h, int timeout_ms, void **out, char *errbuf, int errlen);
 // Returns 0 or <0 on unexpected layout.
 int cap_sck_pb_copy(void *pb, void *dst, int w, int h);
 
+// cap_cg_display_colors maps the display's color space onto ffmpeg's
+// AVColorPrimaries/AVColorTransferCharacteristic numbers. Defaults BT.709.
+void cap_cg_display_colors(uint32_t displayID, int *primaries, int *trc);
+
 void cap_sck_pb_release(void *pb);
 void cap_sck_pb_size(void *pb, int *w, int *h);
 

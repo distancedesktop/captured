@@ -63,7 +63,7 @@ static AVBufferRef *make_frames(AVBufferRef *dev, enum AVPixelFormat hw, enum AV
 // src_w x src_h, converted/uploaded here as the encoder needs.
 int cap_enc_open(cap_enc *e, const char *name, int src_w, int src_h, int w, int h, int fps,
 	int64_t bitrate, int gop, AVBufferRef *hw_dev, enum AVPixelFormat hw_fmt,
-	enum AVPixelFormat sw_fmt, AVDictionary **opts) {
+	enum AVPixelFormat sw_fmt, int primaries, int trc, AVDictionary **opts) {
 	int ret;
 	memset(e, 0, sizeof *e);
 	e->src_w = src_w;
@@ -87,8 +87,8 @@ int cap_enc_open(cap_enc *e, const char *name, int src_w, int src_h, int w, int 
 	c->flags |= AV_CODEC_FLAG_LOW_DELAY;
 	c->color_range = AVCOL_RANGE_MPEG;
 	c->colorspace = AVCOL_SPC_BT709;
-	c->color_primaries = AVCOL_PRI_BT709;
-	c->color_trc = AVCOL_TRC_BT709;
+	c->color_primaries = primaries ? primaries : AVCOL_PRI_BT709;
+	c->color_trc = trc ? trc : AVCOL_TRC_BT709;
 
 	if (hw_fmt != AV_PIX_FMT_NONE && hw_dev) {
 		if (!cap_supports(e->codec, hw_fmt))

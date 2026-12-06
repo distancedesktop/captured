@@ -216,6 +216,9 @@ func (s *session) openEncoder(g grabber) (*encoder, error) {
 		SrcW: sw, SrcH: sh, W: w, H: h, FPS: s.cfg.FPS,
 		Bitrate: s.bitrate.Load(), GOP: s.cfg.GOP, Preset: s.cfg.Preset, Options: s.cfg.Options,
 	}
+	if cg, ok := g.(interface{ colorInfo() (int, int) }); ok {
+		base.Primaries, base.TRC = cg.colorInfo()
+	}
 	var errs []error
 	for _, name := range names {
 		cfg := base

@@ -109,6 +109,9 @@ func (f Frame) Free() { C.av_frame_free(&f.f) }
 // Config describes the encoder to open.
 type Config struct {
 	Encoder    string
+	// Primaries and TRC are AVColorPrimaries/AVColorTransferCharacteristic
+	// values tagging the encoded stream; 0 means BT.709.
+	Primaries, TRC int
 	SrcW, SrcH int // what the capture produces
 	W, H       int // what gets encoded
 	FPS        int
@@ -165,7 +168,7 @@ func Open(cfg Config) (*Encoder, error) {
 		dev = cfg.UploadDev.ref
 	}
 	ret := C.cap_enc_open(&enc.e, name, C.int(cfg.SrcW), C.int(cfg.SrcH), C.int(cfg.W), C.int(cfg.H), C.int(cfg.FPS),
-		C.int64_t(cfg.Bitrate), C.int(gop), dev, hwFmt, swFmt, &dict)
+		C.int64_t(cfg.Bitrate), C.int(gop), dev, hwFmt, swFmt, C.int(cfg.Primaries), C.int(cfg.TRC), &dict)
 	if ret < 0 {
 		C.cap_enc_close(&enc.e)
 		return nil, avErr(cfg.Encoder, ret)

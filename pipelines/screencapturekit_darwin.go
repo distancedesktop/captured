@@ -111,7 +111,9 @@ func (screenCaptureKit) Start(ctx context.Context, displayID uint32, cfg Config)
 		if h == nil {
 			return nil, errors.New(C.GoString((*C.char)(unsafe.Pointer(&errbuf[0]))))
 		}
-		return &sckGrabber{st: h, ctx: ctx, w: d.Width, h: d.Height}, nil
+		var primaries, trc C.int
+		C.cap_cg_display_colors(C.uint32_t(d.sck.ID), &primaries, &trc)
+		return &sckGrabber{st: h, ctx: ctx, w: d.Width, h: d.Height, primaries: int(primaries), trc: int(trc)}, nil
 	}, cfg, false)
 }
 
@@ -119,11 +121,17 @@ func (screenCaptureKit) Start(ctx context.Context, displayID uint32, cfg Config)
 // when the encoder is VideoToolbox; the CPU path locks and copies the same
 // buffer.
 type sckGrabber struct {
-	st      unsafe.Pointer
-	ctx     context.Context
-	w, h    int
-	stopped atomic.Bool
+	st             unsafe.Pointer
+	ctx            context.Context
+	w, h           int
+	primaries, trc int
+	stopped        atomic.Bool
 }
+
+// colorInfo tags the encoded stream with the display's real primaries and
+// transfer instead of the BT.709 defaults, so wide-gamut (Display P3)
+// content decodes with correct colors.
+func (g *sckGrabber) colorInfo() (int, int) { return g.primaries, g.trc }
 
 const sckWaitSlice = 100 * time.Millisecond
 
