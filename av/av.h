@@ -26,7 +26,7 @@ enum AVPixelFormat cap_first_sw(const AVCodec *c);
 const char *cap_err(int e);
 int cap_enc_open(cap_enc *e, const char *name, int src_w, int src_h, int w, int h, int fps,
 	int64_t bitrate, int gop, AVBufferRef *hw_dev, enum AVPixelFormat hw_fmt,
-	enum AVPixelFormat sw_fmt, AVDictionary **opts);
+	enum AVPixelFormat sw_fmt, int primaries, int trc, AVDictionary **opts);
 AVFrame *cap_enc_frame(cap_enc *e);
 int cap_enc_send(cap_enc *e, AVFrame *f);
 int cap_enc_recv(cap_enc *e);
