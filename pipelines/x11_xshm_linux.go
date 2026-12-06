@@ -20,30 +20,33 @@ func init() { Register(x11XShm{}, 5) }
 func (x11XShm) Name() string { return "x11_xshm" }
 
 var (
-	x11Once            sync.Once
-	x11Err             error
-	x11Errors          atomic.Uint64
-	xOpenDisplay       func(string) unsafe.Pointer
-	xCloseDisplay      func(unsafe.Pointer) int32
-	xDefaultScreen     func(unsafe.Pointer) int32
-	xRootWindow        func(unsafe.Pointer, int32) uintptr
-	xDefaultVisual     func(unsafe.Pointer, int32) unsafe.Pointer
-	xDefaultDepth      func(unsafe.Pointer, int32) int32
-	xDisplayWidth      func(unsafe.Pointer, int32) int32
-	xDisplayHeight     func(unsafe.Pointer, int32) int32
-	xGetImage          func(unsafe.Pointer, uintptr, int32, int32, uint32, uint32, uintptr, int32) unsafe.Pointer
-	xDestroyImage      func(unsafe.Pointer) int32
-	xSync              func(unsafe.Pointer, int32) int32
-	xSetErrorHandler   func(uintptr) uintptr
-	xShmQueryExtension func(unsafe.Pointer) int32
-	xShmCreateImage    func(unsafe.Pointer, unsafe.Pointer, uint32, int32, unsafe.Pointer, *xShmInfo, uint32, uint32) unsafe.Pointer
-	xShmAttach         func(unsafe.Pointer, *xShmInfo) int32
-	xShmDetach         func(unsafe.Pointer, *xShmInfo) int32
-	xShmGetImage       func(unsafe.Pointer, uintptr, unsafe.Pointer, int32, int32, uintptr) int32
-	shmget             func(int32, uintptr, int32) int32
-	shmat              func(int32, unsafe.Pointer, int32) unsafe.Pointer
-	shmdt              func(unsafe.Pointer) int32
-	shmctl             func(int32, int32, unsafe.Pointer) int32
+	x11Once              sync.Once
+	x11Err               error
+	x11Errors            atomic.Uint64
+	xOpenDisplay         func(string) unsafe.Pointer
+	xCloseDisplay        func(unsafe.Pointer) int32
+	xDefaultScreen       func(unsafe.Pointer) int32
+	xRootWindow          func(unsafe.Pointer, int32) uintptr
+	xDefaultVisual       func(unsafe.Pointer, int32) unsafe.Pointer
+	xDefaultDepth        func(unsafe.Pointer, int32) int32
+	xDisplayWidth        func(unsafe.Pointer, int32) int32
+	xDisplayHeight       func(unsafe.Pointer, int32) int32
+	xGetImage            func(unsafe.Pointer, uintptr, int32, int32, uint32, uint32, uintptr, int32) unsafe.Pointer
+	xDestroyImage        func(unsafe.Pointer) int32
+	xSync                func(unsafe.Pointer, int32) int32
+	xSetErrorHandler     func(uintptr) uintptr
+	xShmQueryExtension   func(unsafe.Pointer) int32
+	xShmCreateImage      func(unsafe.Pointer, unsafe.Pointer, uint32, int32, unsafe.Pointer, *xShmInfo, uint32, uint32) unsafe.Pointer
+	xShmAttach           func(unsafe.Pointer, *xShmInfo) int32
+	xShmDetach           func(unsafe.Pointer, *xShmInfo) int32
+	xShmGetImage         func(unsafe.Pointer, uintptr, unsafe.Pointer, int32, int32, uintptr) int32
+	xFree                func(unsafe.Pointer) int32
+	xFixesQueryExtension func(unsafe.Pointer, *int32, *int32) int32
+	xFixesGetCursorImage func(unsafe.Pointer) unsafe.Pointer
+	shmget               func(int32, uintptr, int32) int32
+	shmat                func(int32, unsafe.Pointer, int32) unsafe.Pointer
+	shmdt                func(unsafe.Pointer) int32
+	shmctl               func(int32, int32, unsafe.Pointer) int32
 )
 
 func loadX11() error {
@@ -65,6 +68,7 @@ func loadX11() error {
 		purego.RegisterLibFunc(&xDestroyImage, h, "XDestroyImage")
 		purego.RegisterLibFunc(&xSync, h, "XSync")
 		purego.RegisterLibFunc(&xSetErrorHandler, h, "XSetErrorHandler")
+		purego.RegisterLibFunc(&xFree, h, "XFree")
 		var initThreads func() int32
 		purego.RegisterLibFunc(&initThreads, h, "XInitThreads")
 		if initThreads() == 0 {
@@ -80,6 +84,10 @@ func loadX11() error {
 		purego.RegisterLibFunc(&xShmAttach, h, "XShmAttach")
 		purego.RegisterLibFunc(&xShmDetach, h, "XShmDetach")
 		purego.RegisterLibFunc(&xShmGetImage, h, "XShmGetImage")
+		if xf, err := purego.Dlopen("libXfixes.so.3", purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
+			purego.RegisterLibFunc(&xFixesQueryExtension, xf, "XFixesQueryExtension")
+			purego.RegisterLibFunc(&xFixesGetCursorImage, xf, "XFixesGetCursorImage")
+		}
 		if h, err = purego.Dlopen("libc.so.6", purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
 			xShmQueryExtension = nil
 			return
@@ -108,6 +116,74 @@ type xShmInfo struct {
 	ReadOnly int32
 }
 
+// XFixesCursorImage on LP64. Pixels are ARGB with premultiplied alpha.
+type xFixesCursorImage struct {
+	X, Y                      int16
+	Width, Height, XHot, YHot uint16
+	CursorSerial              uint64
+	Pixels                    unsafe.Pointer
+}
+
+func xfixesAvailable(d unsafe.Pointer) bool {
+	if xFixesQueryExtension == nil || xFixesGetCursorImage == nil {
+		return false
+	}
+	var eventBase, errorBase int32
+	return xFixesQueryExtension(d, &eventBase, &errorBase) != 0
+}
+
+func getXFixesCursor(d unsafe.Pointer) *xFixesCursorImage {
+	p := xFixesGetCursorImage(d)
+	if p == nil {
+		return nil
+	}
+	ci := (*xFixesCursorImage)(p)
+	if ci.Pixels == nil || ci.Width == 0 || ci.Height == 0 || ci.XHot >= ci.Width || ci.YHot >= ci.Height {
+		xFree(p)
+		return nil
+	}
+	return ci
+}
+
+func blendPremulChannel(src, dst, alpha uint32) byte {
+	return byte((src*255 + dst*(255-alpha) + 127) / 255)
+}
+
+func compositeXFixesCursor(dst []byte, w, h int, ci *xFixesCursorImage, xoff, yoff int) {
+	left := int(ci.X) - int(ci.XHot) - xoff
+	top := int(ci.Y) - int(ci.YHot) - yoff
+	cw, ch := int(ci.Width), int(ci.Height)
+	x0 := max(0, -left)
+	y0 := max(0, -top)
+	x1 := min(cw, w-left)
+	y1 := min(ch, h-top)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	pixels := unsafe.Slice((*uint32)(ci.Pixels), cw*ch)
+	for sy := y0; sy < y1; sy++ {
+		for sx := x0; sx < x1; sx++ {
+			p := pixels[sy*cw+sx]
+			a := p >> 24
+			if a == 0 {
+				continue
+			}
+			di := ((top+sy)*w + left + sx) * 4
+			if a == 255 {
+				dst[di] = byte(p)
+				dst[di+1] = byte(p >> 8)
+				dst[di+2] = byte(p >> 16)
+				dst[di+3] = 255
+				continue
+			}
+			dst[di] = blendPremulChannel(p&0xff, uint32(dst[di]), uint32(a))
+			dst[di+1] = blendPremulChannel((p>>8)&0xff, uint32(dst[di+1]), uint32(a))
+			dst[di+2] = blendPremulChannel((p>>16)&0xff, uint32(dst[di+2]), uint32(a))
+			dst[di+3] = 255
+		}
+	}
+}
+
 type x11Grabber struct {
 	display  unsafe.Pointer
 	root     uintptr
@@ -115,6 +191,7 @@ type x11Grabber struct {
 	image    unsafe.Pointer
 	shm      xShmInfo
 	attached bool
+	xfixes   bool
 }
 
 func openX11() (*x11Grabber, error) {
@@ -130,7 +207,7 @@ func openX11() (*x11Grabber, error) {
 		return nil, fmt.Errorf("cannot open X11 display %q", name)
 	}
 	s := xDefaultScreen(d)
-	g := &x11Grabber{display: d, root: xRootWindow(d, s), w: int(xDisplayWidth(d, s)), h: int(xDisplayHeight(d, s)), shm: xShmInfo{ID: -1}}
+	g := &x11Grabber{display: d, root: xRootWindow(d, s), w: int(xDisplayWidth(d, s)), h: int(xDisplayHeight(d, s)), shm: xShmInfo{ID: -1}, xfixes: xfixesAvailable(d)}
 	if g.w <= 0 || g.h <= 0 || g.w > 32768 || g.h > 32768 {
 		g.close()
 		return nil, fmt.Errorf("invalid X11 root dimensions")
@@ -214,7 +291,16 @@ func (g *x11Grabber) grab(dst []byte) error {
 		}
 		defer g.dropImage()
 	}
-	return copyXImage(dst, (*xImage)(g.image), g.w, g.h)
+	if err := copyXImage(dst, (*xImage)(g.image), g.w, g.h); err != nil {
+		return err
+	}
+	if g.xfixes {
+		if ci := getXFixesCursor(g.display); ci != nil {
+			compositeXFixesCursor(dst, g.w, g.h, ci, 0, 0)
+			xFree(unsafe.Pointer(ci))
+		}
+	}
+	return nil
 }
 
 func (g *x11Grabber) dropImage() {

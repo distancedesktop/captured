@@ -40,6 +40,22 @@ const (
 	glColorBufferBit       = 0x4000
 	glLinear               = 0x2601
 	glRGBA8                = 0x8058
+	glCompileStatus        = 0x8B81
+	glLinkStatus           = 0x8B82
+	glInfoLogLength        = 0x8B84
+	glVertexShader         = 0x8B31
+	glFragmentShader       = 0x8B30
+	glArrayBuffer          = 0x8892
+	glStaticDraw           = 0x88E4
+	glFloat                = 0x1406
+	glTriangleStrip        = 0x0005
+	glBlend                = 0x0BE2
+	glOne                  = 1
+	glOneMinusSrcAlpha     = 0x0303
+	glTexture0             = 0x84C0
+	glTextureWrapS         = 0x2802
+	glTextureWrapT         = 0x2803
+	glClampToEdge          = 0x812F
 )
 
 // Per-plane dma-buf attributes: fd, offset, pitch, modifier lo, modifier hi.
@@ -85,6 +101,38 @@ var (
 	glGetError                   func() uint32
 	glBlitFramebuffer            func(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1 int32, mask, filter uint32)
 	glTexStorage2D               func(target uint32, levels int32, format uint32, w, h int32)
+	glTexImage2D                 func(target uint32, level int32, internalFormat int32, w, h int32, border int32, format, typ uint32, pixels unsafe.Pointer)
+	glCreateShader               func(typ uint32) uint32
+	glShaderSource               func(shader uint32, count int32, strs unsafe.Pointer, lengths *int32)
+	glCompileShader              func(shader uint32)
+	glGetShaderiv                func(shader, pname uint32, out *int32)
+	glGetShaderInfoLog           func(shader uint32, maxLen int32, outLen *int32, log unsafe.Pointer)
+	glDeleteShader               func(shader uint32)
+	glCreateProgram              func() uint32
+	glAttachShader               func(program, shader uint32)
+	glLinkProgram                func(program uint32)
+	glGetProgramiv               func(program, pname uint32, out *int32)
+	glGetProgramInfoLog          func(program uint32, maxLen int32, outLen *int32, log unsafe.Pointer)
+	glDeleteProgram              func(program uint32)
+	glUseProgram                 func(program uint32)
+	glGetAttribLocation          func(program uint32, name string) int32
+	glGetUniformLocation         func(program uint32, name string) int32
+	glUniform1i                  func(location int32, v int32)
+	glUniform2f                  func(location int32, x, y float32)
+	glGenBuffers                 func(n int32, ids *uint32)
+	glDeleteBuffers              func(n int32, ids *uint32)
+	glBindBuffer                 func(target, id uint32)
+	glBufferData                 func(target uint32, size int32, data unsafe.Pointer, usage uint32)
+	glVertexAttribPointer        func(index uint32, size int32, typ uint32, normalized uint8, stride int32, data unsafe.Pointer)
+	glEnableVertexAttribArray    func(index uint32)
+	glDrawArrays                 func(mode uint32, first, count int32)
+	glViewport                   func(x, y, w, h int32)
+	glEnable                     func(cap uint32)
+	glDisable                    func(cap uint32)
+	glBlendFunc                  func(src, dst uint32)
+	glActiveTexture              func(tex uint32)
+	glClearColor                 func(r, g, b, a float32)
+	glClear                      func(mask uint32)
 )
 
 func loadEGL() error {
@@ -146,6 +194,38 @@ func loadEGL() error {
 		purego.RegisterLibFunc(&glGetError, gles, "glGetError")
 		purego.RegisterLibFunc(&glBlitFramebuffer, gles, "glBlitFramebuffer")
 		purego.RegisterLibFunc(&glTexStorage2D, gles, "glTexStorage2D")
+		purego.RegisterLibFunc(&glTexImage2D, gles, "glTexImage2D")
+		purego.RegisterLibFunc(&glCreateShader, gles, "glCreateShader")
+		purego.RegisterLibFunc(&glShaderSource, gles, "glShaderSource")
+		purego.RegisterLibFunc(&glCompileShader, gles, "glCompileShader")
+		purego.RegisterLibFunc(&glGetShaderiv, gles, "glGetShaderiv")
+		purego.RegisterLibFunc(&glGetShaderInfoLog, gles, "glGetShaderInfoLog")
+		purego.RegisterLibFunc(&glDeleteShader, gles, "glDeleteShader")
+		purego.RegisterLibFunc(&glCreateProgram, gles, "glCreateProgram")
+		purego.RegisterLibFunc(&glAttachShader, gles, "glAttachShader")
+		purego.RegisterLibFunc(&glLinkProgram, gles, "glLinkProgram")
+		purego.RegisterLibFunc(&glGetProgramiv, gles, "glGetProgramiv")
+		purego.RegisterLibFunc(&glGetProgramInfoLog, gles, "glGetProgramInfoLog")
+		purego.RegisterLibFunc(&glDeleteProgram, gles, "glDeleteProgram")
+		purego.RegisterLibFunc(&glUseProgram, gles, "glUseProgram")
+		purego.RegisterLibFunc(&glGetAttribLocation, gles, "glGetAttribLocation")
+		purego.RegisterLibFunc(&glGetUniformLocation, gles, "glGetUniformLocation")
+		purego.RegisterLibFunc(&glUniform1i, gles, "glUniform1i")
+		purego.RegisterLibFunc(&glUniform2f, gles, "glUniform2f")
+		purego.RegisterLibFunc(&glGenBuffers, gles, "glGenBuffers")
+		purego.RegisterLibFunc(&glDeleteBuffers, gles, "glDeleteBuffers")
+		purego.RegisterLibFunc(&glBindBuffer, gles, "glBindBuffer")
+		purego.RegisterLibFunc(&glBufferData, gles, "glBufferData")
+		purego.RegisterLibFunc(&glVertexAttribPointer, gles, "glVertexAttribPointer")
+		purego.RegisterLibFunc(&glEnableVertexAttribArray, gles, "glEnableVertexAttribArray")
+		purego.RegisterLibFunc(&glDrawArrays, gles, "glDrawArrays")
+		purego.RegisterLibFunc(&glViewport, gles, "glViewport")
+		purego.RegisterLibFunc(&glEnable, gles, "glEnable")
+		purego.RegisterLibFunc(&glDisable, gles, "glDisable")
+		purego.RegisterLibFunc(&glBlendFunc, gles, "glBlendFunc")
+		purego.RegisterLibFunc(&glActiveTexture, gles, "glActiveTexture")
+		purego.RegisterLibFunc(&glClearColor, gles, "glClearColor")
+		purego.RegisterLibFunc(&glClear, gles, "glClear")
 	})
 	return eglErr
 }
@@ -233,5 +313,127 @@ func (g *eglGPU) destroy() {
 	}
 	if g.gbm != 0 {
 		gbmDeviceDestroy(g.gbm)
+	}
+}
+
+const overlayVertexShader = `#version 300 es
+precision mediump float;
+in vec2 position;
+uniform vec2 targetSize;
+uniform vec2 cursorPos;
+uniform vec2 cursorSize;
+out vec2 texUV;
+void main() {
+	vec2 p = cursorPos + position * cursorSize;
+	texUV = position;
+	gl_Position = vec4(p / targetSize * 2.0 - 1.0, 0.0, 1.0);
+}`
+
+const overlayFragmentShader = `#version 300 es
+precision mediump float;
+in vec2 texUV;
+uniform sampler2D cursorTex;
+out vec4 outColor;
+void main() {
+	outColor = texture(cursorTex, texUV);
+}`
+
+func compileGLShader(typ uint32, src string) (uint32, error) {
+	sh := glCreateShader(typ)
+	if sh == 0 {
+		return 0, fmt.Errorf("glCreateShader failed")
+	}
+	buf := append([]byte(src), 0)
+	p := unsafe.Pointer(&buf[0])
+	glShaderSource(sh, 1, unsafe.Pointer(&p), nil)
+	glCompileShader(sh)
+	var ok int32
+	glGetShaderiv(sh, glCompileStatus, &ok)
+	if ok != 0 {
+		return sh, nil
+	}
+	logbuf := make([]byte, 1024)
+	var n int32
+	glGetShaderInfoLog(sh, int32(len(logbuf)), &n, unsafe.Pointer(&logbuf[0]))
+	glDeleteShader(sh)
+	return 0, fmt.Errorf("shader compile failed: %s", strings.TrimRight(string(logbuf[:max(0, int(n)-1)]), "\x00"))
+}
+
+func newGLOverlay() (*glOverlay, error) {
+	vs, err := compileGLShader(glVertexShader, overlayVertexShader)
+	if err != nil {
+		return nil, err
+	}
+	defer glDeleteShader(vs)
+	fs, err := compileGLShader(glFragmentShader, overlayFragmentShader)
+	if err != nil {
+		return nil, err
+	}
+	defer glDeleteShader(fs)
+	program := glCreateProgram()
+	glAttachShader(program, vs)
+	glAttachShader(program, fs)
+	glLinkProgram(program)
+	var ok int32
+	glGetProgramiv(program, glLinkStatus, &ok)
+	if ok == 0 {
+		logbuf := make([]byte, 1024)
+		var n int32
+		glGetProgramInfoLog(program, int32(len(logbuf)), &n, unsafe.Pointer(&logbuf[0]))
+		glDeleteProgram(program)
+		return nil, fmt.Errorf("overlay shader link failed: %s", strings.TrimRight(string(logbuf[:max(0, int(n)-1)]), "\x00"))
+	}
+	o := &glOverlay{
+		program:    program,
+		position:   uint32(glGetAttribLocation(program, "position")),
+		targetSize: glGetUniformLocation(program, "targetSize"),
+		cursorPos:  glGetUniformLocation(program, "cursorPos"),
+		cursorSize: glGetUniformLocation(program, "cursorSize"),
+		cursorTex:  glGetUniformLocation(program, "cursorTex"),
+	}
+	verts := []float32{0, 0, 1, 0, 0, 1, 1, 1}
+	glGenBuffers(1, &o.vbo)
+	glBindBuffer(glArrayBuffer, o.vbo)
+	glBufferData(glArrayBuffer, int32(len(verts)*4), unsafe.Pointer(&verts[0]), glStaticDraw)
+	return o, nil
+}
+
+// glOverlay alpha-blends a premultiplied cursor texture into the current draw
+// framebuffer. Screen coordinates are top-left relative, matching the inverted
+// GL orientation of the imported scanout.
+type glOverlay struct {
+	program, vbo                      uint32
+	position                          uint32
+	targetSize, cursorPos, cursorSize int32
+	cursorTex                         int32
+}
+
+func (o *glOverlay) draw(tex uint32, x, y, w, h, targetW, targetH float32) {
+	glViewport(0, 0, int32(targetW), int32(targetH))
+	glUseProgram(o.program)
+	glUniform2f(o.targetSize, targetW, targetH)
+	glUniform2f(o.cursorPos, x, y)
+	glUniform2f(o.cursorSize, w, h)
+	glUniform1i(o.cursorTex, 0)
+	glActiveTexture(glTexture0)
+	glBindTexture(glTexture2D, tex)
+	glEnable(glBlend)
+	glBlendFunc(glOne, glOneMinusSrcAlpha)
+	glBindBuffer(glArrayBuffer, o.vbo)
+	glVertexAttribPointer(o.position, 2, glFloat, 0, 0, nil)
+	glEnableVertexAttribArray(o.position)
+	glDrawArrays(glTriangleStrip, 0, 4)
+	glDisable(glBlend)
+}
+
+func (o *glOverlay) destroy() {
+	if o == nil {
+		return
+	}
+	if o.vbo != 0 {
+		glDeleteBuffers(1, &o.vbo)
+	}
+	if o.program != 0 {
+		glDeleteProgram(o.program)
 	}
 }

@@ -3,6 +3,7 @@
 package pipelines
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,15 @@ var (
 	drmGetVersion                func(fd int) unsafe.Pointer
 	drmFreeVersion               func(p unsafe.Pointer)
 	drmGetRenderDeviceNameFromFd func(fd int) string
+	drmSetClientCap              func(fd int, capability, value uint64) int32
+	drmModeGetPlaneResources     func(fd int) unsafe.Pointer
+	drmModeFreePlaneResources    func(p unsafe.Pointer)
+	drmModeGetPlane              func(fd int, id uint32) unsafe.Pointer
+	drmModeFreePlane             func(p unsafe.Pointer)
+	drmModeObjectGetProperties   func(fd int, objectID, objectType uint32) unsafe.Pointer
+	drmModeFreeObjectProperties  func(p unsafe.Pointer)
+	drmModeGetProperty           func(fd int, id uint32) unsafe.Pointer
+	drmModeFreeProperty          func(p unsafe.Pointer)
 )
 
 func loadDRM() error {
@@ -59,6 +69,15 @@ func loadDRM() error {
 		purego.RegisterLibFunc(&drmGetVersion, h, "drmGetVersion")
 		purego.RegisterLibFunc(&drmFreeVersion, h, "drmFreeVersion")
 		purego.RegisterLibFunc(&drmGetRenderDeviceNameFromFd, h, "drmGetRenderDeviceNameFromFd")
+		purego.RegisterLibFunc(&drmSetClientCap, h, "drmSetClientCap")
+		purego.RegisterLibFunc(&drmModeGetPlaneResources, h, "drmModeGetPlaneResources")
+		purego.RegisterLibFunc(&drmModeFreePlaneResources, h, "drmModeFreePlaneResources")
+		purego.RegisterLibFunc(&drmModeGetPlane, h, "drmModeGetPlane")
+		purego.RegisterLibFunc(&drmModeFreePlane, h, "drmModeFreePlane")
+		purego.RegisterLibFunc(&drmModeObjectGetProperties, h, "drmModeObjectGetProperties")
+		purego.RegisterLibFunc(&drmModeFreeObjectProperties, h, "drmModeFreeObjectProperties")
+		purego.RegisterLibFunc(&drmModeGetProperty, h, "drmModeGetProperty")
+		purego.RegisterLibFunc(&drmModeFreeProperty, h, "drmModeFreeProperty")
 	})
 	return drmErr
 }
@@ -130,6 +149,41 @@ type drmModeFB2 struct {
 	Offsets     [4]uint32
 }
 
+type drmModePlane struct {
+	CountFormats  uint32
+	Formats       unsafe.Pointer
+	PlaneID       uint32
+	CrtcID        uint32
+	FbID          uint32
+	CrtcX, CrtcY  uint32
+	X, Y          uint32
+	PossibleCrtcs uint32
+	GammaSize     uint32
+}
+
+type drmModePlaneRes struct {
+	CountPlanes uint32
+	Planes      unsafe.Pointer
+}
+
+type drmModeObjectProperties struct {
+	CountProps uint32
+	Props      unsafe.Pointer
+	PropValues unsafe.Pointer
+}
+
+type drmModeProperty struct {
+	PropID      uint32
+	Flags       uint32
+	Name        [32]byte
+	CountValues int32
+	Values      unsafe.Pointer
+	CountEnums  int32
+	Enums       unsafe.Pointer
+	CountBlobs  int32
+	BlobIDs     unsafe.Pointer
+}
+
 type drmVersion struct {
 	Major, Minor, Patch int32
 	NameLen             int32
@@ -142,6 +196,10 @@ const (
 	drmFormatXRGB8888  = 0x34325258
 	drmFormatARGB8888  = 0x34325241
 	drmFbModifiers     = 2 // DRM_MODE_FB_MODIFIERS
+
+	drmClientCapUniversalPlanes = 2
+	drmModeObjectPlane          = 0xeeeeeeee
+	drmPlaneTypeCursor          = 2
 )
 
 var connectorTypeNames = map[uint32]string{
@@ -322,6 +380,73 @@ func primeFD(fd int, handle uint32) (int, error) {
 		return -1, fmt.Errorf("drmPrimeHandleToFD failed")
 	}
 	return int(out), nil
+}
+
+func drmPropertyName(n [32]byte) string {
+	if i := bytes.IndexByte(n[:], 0); i >= 0 {
+		return string(n[:i])
+	}
+	return string(n[:])
+}
+
+func drmPlaneType(fd int, planeID uint32) uint32 {
+	op := drmModeObjectGetProperties(fd, planeID, drmModeObjectPlane)
+	if op == nil {
+		return 0
+	}
+	defer drmModeFreeObjectProperties(op)
+	props := (*drmModeObjectProperties)(op)
+	if props.CountProps <= 0 || props.Props == nil || props.PropValues == nil {
+		return 0
+	}
+	ids := unsafe.Slice((*uint32)(props.Props), props.CountProps)
+	values := unsafe.Slice((*uint64)(props.PropValues), props.CountProps)
+	for i, id := range ids {
+		pp := drmModeGetProperty(fd, id)
+		if pp == nil {
+			continue
+		}
+		p := (*drmModeProperty)(pp)
+		if drmPropertyName(p.Name) == "type" {
+			v := uint32(values[i])
+			drmModeFreeProperty(pp)
+			return v
+		}
+		drmModeFreeProperty(pp)
+	}
+	return 0
+}
+
+func getDRMPlane(fd int, id uint32) (drmModePlane, bool) {
+	pp := drmModeGetPlane(fd, id)
+	if pp == nil {
+		return drmModePlane{}, false
+	}
+	p := *(*drmModePlane)(pp)
+	drmModeFreePlane(pp)
+	return p, true
+}
+
+// cursorPlane returns the cursor plane currently enabled on crtc. Planes are
+// only visible to processes that opt into universal planes.
+func cursorPlane(fd int, crtc uint32) (drmModePlane, bool) {
+	drmSetClientCap(fd, drmClientCapUniversalPlanes, 1)
+	prp := drmModeGetPlaneResources(fd)
+	if prp == nil {
+		return drmModePlane{}, false
+	}
+	defer drmModeFreePlaneResources(prp)
+	pr := (*drmModePlaneRes)(prp)
+	if pr.CountPlanes <= 0 || pr.Planes == nil {
+		return drmModePlane{}, false
+	}
+	for _, id := range unsafe.Slice((*uint32)(pr.Planes), pr.CountPlanes) {
+		p, ok := getDRMPlane(fd, id)
+		if ok && p.CrtcID == crtc && p.FbID != 0 && drmPlaneType(fd, id) == drmPlaneTypeCursor {
+			return p, true
+		}
+	}
+	return drmModePlane{}, false
 }
 
 // scanoutFB resolves the CRTC's current framebuffer through get, retrying when
