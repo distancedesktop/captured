@@ -112,9 +112,6 @@ void *cap_sck_start(uint32_t displayID, int w, int h, int fps, char *errbuf, int
         cfg.height = h;
         cfg.minimumFrameInterval = CMTimeMake(1, fps);
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        cfg.colorSpace = srgb;
-        CGColorSpaceRelease(srgb);
         cfg.queueDepth = 4;
         cfg.showsCursor = YES;
         SCContentFilter *filter =
