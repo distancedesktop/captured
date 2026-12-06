@@ -42,7 +42,10 @@ static int cap_vt_blit(AVFrame *dst, void *pixbuf) {
 */
 import "C"
 
-import "unsafe"
+import (
+	"fmt"
+	"unsafe"
+)
 
 // FillVideoToolbox points f at a ScreenCaptureKit CVPixelBuffer of pw x ph.
 // It wraps pixbuf directly when it matches the frame's size (zero copy),
@@ -56,8 +59,11 @@ func (f Frame) FillVideoToolbox(pixbuf unsafe.Pointer, pw, ph int) error {
 	} else {
 		ret = C.cap_vt_blit(f.f, pixbuf)
 	}
-	if ret < 0 {
-		return avErr("videotoolbox frame", ret)
+	if ret != 0 {
+		if ret < 0 {
+			return avErr("videotoolbox frame", ret)
+		}
+		return fmt.Errorf("videotoolbox frame: OSStatus %d", int(ret))
 	}
 	return nil
 }

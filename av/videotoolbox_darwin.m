@@ -7,9 +7,9 @@ static VTPixelTransferSessionRef g_transfer;
 
 int cap_vt_transfer(void *dstpb, void *srcpb) {
     if (!g_transfer) {
-        VTPixelTransferSessionCreate(NULL, &g_transfer);
-        if (!g_transfer)
-            return -1;
+        OSStatus st = VTPixelTransferSessionCreate(NULL, &g_transfer);
+        if (st != noErr || !g_transfer)
+            return st != noErr ? (int)st : -1;
     }
     OSStatus st = VTPixelTransferSessionTransferImage(g_transfer,
         (CVPixelBufferRef)srcpb, (CVPixelBufferRef)dstpb);
