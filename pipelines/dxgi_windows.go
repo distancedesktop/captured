@@ -673,7 +673,7 @@ func (g *dxgiGrabber) duplicate() error {
 	if d.Rotation == rot90 || d.Rotation == rot270 {
 		w, h = th, tw
 	}
-	if g.w != 0 && (w != g.w || h != g.h) {
+	if g.w != 0 && (w != g.w || h != g.h || d.Rotation != g.rot) {
 		dup.release()
 		return fmt.Errorf("%s changed mode from %dx%d to %dx%d; start a new stream", g.device, g.w, g.h, w, h)
 	}
@@ -740,6 +740,13 @@ func (g *dxgiGrabber) next() error {
 		res.release()
 		g.dup.call(vDuplReleaseFrame)
 		if err != nil {
+			if transient(err) {
+				// e.g. a desktop switch hit the cursor-shape read;
+				// recover the same way as an acquisition failure.
+				g.dup.release()
+				g.dup = nil
+				continue
+			}
 			return err
 		}
 		if g.have && !time.Now().Before(deadline) {
