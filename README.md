@@ -13,7 +13,7 @@ Captures a display and encodes it in the same process. The Distance agent spawns
 | `kms_linear` | `kms_linear_linux.go` | Maps a linear scanout buffer and copies it (virtio-gpu, simpledrm, some iGPUs). Refuses tiled buffers. |
 | `x11_xshm` | `x11_xshm_linux.go` | X11 root window (display 0), using MIT-SHM with an XGetImage fallback. Needs `DISPLAY` and X server authorization. Lower priority than KMS. No cursor. |
 | `screencapturekit` | `screencapturekit_darwin.go` | macOS ScreenCaptureKit via sckit-go. |
-| `dxgi` | `dxgi_windows.go` | Windows DXGI Desktop Duplication, staging texture copy. No cursor. Repeats the last frame when the screen is idle and recreates the duplication on access loss (UAC, mode change, fullscreen). |
+| `dxgi` | `dxgi_windows.go` | Windows DXGI Desktop Duplication. When the encoder takes D3D11 frames at the capture size (nvenc, amf, mf, qsv), the duplication moves onto the encoder's device and frames are copied GPU to GPU straight into it; scaled or rotated outputs fall back to a staging texture copy, and `video.options` `dxgi.zerocopy=0` forces that path. Cursor included. Repeats the last frame when the screen is idle and recreates the duplication on access loss (UAC, mode change, fullscreen). |
 
 Shared bits: `pipeline.go` (interface and registry), `session.go` (the capture and encode loop, encoder choice, stats), `drm_linux.go`, `egl_linux.go`, `cuda_linux.go`. Capture libraries are loaded at runtime with purego (golang.org/x/sys/windows on Windows). libav is linked with cgo.
 

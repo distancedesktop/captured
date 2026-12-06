@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,19 +16,29 @@ import (
 	"time"
 	"unsafe"
 
+	"distancedesktop/captured/av"
 	"golang.org/x/sys/windows"
 )
 
 // dxgi: DXGI Desktop Duplication. AcquireNextFrame blocks until the compositor
 // presents something, so the source sets the rate (capped at the requested
 // fps). When nothing changes, the last frame is sent again at the requested
-// fps so the stream never goes quiet. Each frame is copied into a staging
-// texture on the GPU, mapped, and packed into BGRA.
+// fps so the stream never goes quiet.
+//
+// Two paths to the encoder:
+// - zero copy (default when the encoder accepts it): when the encoder takes
+//   D3D11 frames at the capture size, frames are copied GPU to GPU straight
+//   into the encoder's texture. The duplication is re-created on the encoder's
+//   device (D3D11 objects can't cross devices). video.options dxgi.zerocopy=0
+//   disables this path.
+// - system memory: each frame is copied into a staging texture, mapped, and
+//   packed into BGRA. Scaled or rotated outputs take this path: there's no
+//   GPU-side scaler/rotator here.
 //
 // Runs in the interactive user's session. The secure desktop (UAC, lock
 // screen) can only be duplicated by SYSTEM; for everyone else the stream keeps
-// repeating the last frame until the normal desktop is back. The cursor isn't
-// in the image (DXGI reports it separately).
+// repeating the last frame until the normal desktop is back. DXGI reports the
+// cursor separately; it is composited into the frames sent to the encoder.
 
 type dxgi struct{}
 
@@ -48,7 +59,7 @@ func (dxgi) Probe(ctx context.Context) error {
 	var first error
 	for _, o := range outs {
 		err := onOwnThread(func() error {
-			g, err := openDXGI(o, 60)
+			g, err := openDXGI(o, 60, false)
 			if err != nil {
 				return err
 			}
@@ -82,7 +93,20 @@ func (dxgi) Start(ctx context.Context, displayID uint32, cfg Config) (Session, e
 		return nil, err
 	}
 	o := outs[i]
-	return startSession(ctx, func() (grabber, error) { return openDXGI(o, cfg.FPS) }, cfg, false)
+	// Zero copy is the default. dxgi.zerocopy=0 forces the staging path; a
+	// device, encoder, size, or rotation that can't do zero copy falls back the
+	// same way.
+	zerocopy := cfg.Options["dxgi.zerocopy"] != "0" && cfg.Options["dxgi.zerocopy"] != "false"
+	// dxgi.zerocopy is a pipeline flag, not an encoder option; drop it from a
+	// copy rather than the shared video.options map, so a restart keeps it.
+	opts := make(map[string]string, len(cfg.Options))
+	for k, v := range cfg.Options {
+		if k != "dxgi.zerocopy" {
+			opts[k] = v
+		}
+	}
+	cfg.Options = opts
+	return startSession(ctx, func() (grabber, error) { return openDXGI(o, cfg.FPS, zerocopy) }, cfg, false)
 }
 
 // COM plumbing. A COM object is a pointer to a vtable pointer.
@@ -111,10 +135,13 @@ const (
 	vOutput1DuplicateOut   = 22
 	vDuplGetDesc           = 7
 	vDuplAcquireNextFrame  = 8
+	vDuplGetPointerShape   = 11
 	vDuplReleaseFrame      = 14
 	vDeviceCreateTexture2D = 5
+	vDeviceImmediateCtx    = 40
 	vContextMap            = 14
 	vContextUnmap          = 15
+	vContextCopySubregion  = 46
 	vContextCopyResource   = 47
 	vTexture2DGetDesc      = 10
 )
@@ -258,6 +285,7 @@ type dxgiOutput struct {
 	rect     dxgiRect
 	rotation uint32
 	hz       float64
+	adapter  int // its adapter's index in DXGI enumeration order
 }
 
 func newFactory() (*com, error) {
@@ -272,10 +300,11 @@ func newFactory() (*com, error) {
 	return f, nil
 }
 
-// eachOutput calls fn for every output of every adapter, in DXGI order. fn
-// owns neither object; returning true stops the walk with both still alive
-// (the caller releases them).
-func eachOutput(f *com, fn func(a, o *com, d *dxgiOutputDesc) bool) (a, o *com, err error) {
+// eachOutput calls fn for every output of every adapter, in DXGI order, with
+// the adapter's index (what ffmpeg's d3d11va device string means). fn owns
+// neither object; returning true stops the walk with both still alive (the
+// caller releases them).
+func eachOutput(f *com, fn func(a, o *com, ai int, d *dxgiOutputDesc) bool) (a, o *com, err error) {
 	for ai := 0; ; ai++ {
 		var ad *com
 		r := f.call(vFactoryEnumAdapters1, uintptr(ai), ptr(&ad))
@@ -301,7 +330,7 @@ func eachOutput(f *com, fn func(a, o *com, d *dxgiOutputDesc) bool) (a, o *com, 
 				ad.release()
 				return nil, nil, fmt.Errorf("IDXGIOutput::GetDesc: %w", err)
 			}
-			if fn(ad, out, &d) {
+			if fn(ad, out, ai, &d) {
 				return ad, out, nil
 			}
 			out.release()
@@ -319,11 +348,11 @@ func dxgiOutputs() ([]dxgiOutput, error) {
 	defer f.release()
 	info := displayConfigInfo()
 	var outs []dxgiOutput
-	_, _, err = eachOutput(f, func(_, _ *com, d *dxgiOutputDesc) bool {
+	_, _, err = eachOutput(f, func(_, _ *com, ai int, d *dxgiOutputDesc) bool {
 		if d.AttachedToDesktop == 0 {
 			return false
 		}
-		o := dxgiOutput{device: windows.UTF16ToString(d.DeviceName[:]), rect: d.DesktopCoordinates, rotation: d.Rotation}
+		o := dxgiOutput{device: windows.UTF16ToString(d.DeviceName[:]), rect: d.DesktopCoordinates, rotation: d.Rotation, adapter: ai}
 		o.name = strings.TrimPrefix(o.device, `\\.\`)
 		if i, ok := info[o.device]; ok {
 			if i.name != "" {
@@ -465,6 +494,11 @@ type dxgiFrameInfo struct {
 	PointerShapeSize    uint32
 }
 
+type dxgiPointerShapeInfo struct {
+	Type, Width, Height, Pitch uint32
+	HotX, HotY                 int32
+}
+
 type d3d11Texture2DDesc struct {
 	Width, Height, MipLevels, ArraySize, Format uint32
 	SampleCount, SampleQuality                  uint32
@@ -477,30 +511,67 @@ type d3d11Mapped struct {
 	DepthPitch uint32
 }
 
+type d3d11Box struct {
+	Left, Top, Front    uint32
+	Right, Bottom, Back uint32
+}
+
 const (
-	rot90  = 2
-	rot180 = 3
-	rot270 = 4
+	rotIdentity = 1
+	rot90       = 2
+	rot180      = 3
+	rot270      = 4
+
+	d3d11UsageDefault = 0
 
 	fmtB8G8R8A8       = 87
 	fmtB8G8R8X8       = 88
 	fmtB8G8R8A8sRGB   = 91
 	d3d11UsageStaging = 3
+	d3d11CPUWrite     = 0x10000
 	d3d11CPURead      = 0x20000
 	d3d11MapRead      = 1
+	d3d11MapReadWrite = 3
+
+	pointerShapeMono        = 1
+	pointerShapeColor       = 2
+	pointerShapeMaskedColor = 4
 )
 
 var errInterrupted = errors.New("interrupted")
 
+type dxgiCursor struct {
+	x, y    int
+	visible bool
+	kind    uint32
+	width   int
+	height  int // the drawn height; monochrome shape data is twice this tall
+	pitch   int
+	shape   []byte
+}
+
 type dxgiGrabber struct {
-	device string
-	out1   *com // IDXGIOutput1
-	dev    *com // ID3D11Device
-	ctx    *com // ID3D11DeviceContext
-	dup    *com // IDXGIOutputDuplication, nil while the desktop is out of reach
-	stage  *com // staging ID3D11Texture2D
-	desk   uintptr
-	orig   uintptr // the thread's desktop before useInputDesktop; not ours to close
+	device  string
+	adapter int
+	out1    *com // IDXGIOutput1
+	dev     *com // ID3D11Device
+	ctx     *com // ID3D11DeviceContext
+	dup     *com // IDXGIOutputDuplication, nil while the desktop is out of reach
+	stage   *com // staging ID3D11Texture2D (system memory path)
+	desk    uintptr
+	orig    uintptr // the thread's desktop before useInputDesktop; not ours to close
+
+	// zero copy: duplication runs on the encoder's D3D11 device; fdev/fctx are
+	// its device and immediate context (owned by the av.HWDevice, not us).
+	// hwLast is the default-usage texture take() copies into and deliverHW
+	// copies out of. zerocopy opts the pipeline into this path at all.
+	zerocopy    bool
+	hwMode      bool
+	fdev        *com
+	fctx        *com
+	hwLast      *com
+	cursorStage *com
+	cursor      dxgiCursor
 
 	w, h   int // as the user sees it
 	tw, th int // as the texture is laid out (unrotated scanout)
@@ -514,13 +585,13 @@ type dxgiGrabber struct {
 	stop     atomic.Bool
 }
 
-func openDXGI(o dxgiOutput, fps int) (*dxgiGrabber, error) {
+func openDXGI(o dxgiOutput, fps int, zerocopy bool) (*dxgiGrabber, error) {
 	fps = clampFPS(fps)
 	dpiAware()
 	if err := procD3D11CreateDevice.Find(); err != nil {
 		return nil, fmt.Errorf("d3d11.dll: %w", err)
 	}
-	g := &dxgiGrabber{device: o.device, interval: time.Second / time.Duration(fps)}
+	g := &dxgiGrabber{device: o.device, adapter: o.adapter, zerocopy: zerocopy, interval: time.Second / time.Duration(fps)}
 	// AcquireNextFrame's timeout rounds to the system tick (15.6 ms by
 	// default), which caps an idle 60 fps stream near 40 fps.
 	if procTimeBeginPeriod.Find() == nil {
@@ -535,7 +606,7 @@ func openDXGI(o dxgiOutput, fps int) (*dxgiGrabber, error) {
 	if err != nil {
 		return fail(err)
 	}
-	adapter, out, err := eachOutput(f, func(_, _ *com, d *dxgiOutputDesc) bool {
+	adapter, out, err := eachOutput(f, func(_, _ *com, _ int, d *dxgiOutputDesc) bool {
 		return windows.UTF16ToString(d.DeviceName[:]) == o.device
 	})
 	f.release()
@@ -587,8 +658,12 @@ func (g *dxgiGrabber) useInputDesktop() {
 
 func (g *dxgiGrabber) duplicate() error {
 	g.useInputDesktop()
+	dev := g.dev // the encoder's device in zero copy mode
+	if g.hwMode {
+		dev = g.fdev
+	}
 	var dup *com
-	if err := hrErr(g.out1.call(vOutput1DuplicateOut, uintptr(unsafe.Pointer(g.dev)), ptr(&dup))); err != nil {
+	if err := hrErr(g.out1.call(vOutput1DuplicateOut, uintptr(unsafe.Pointer(dev)), ptr(&dup))); err != nil {
 		return fmt.Errorf("DuplicateOutput: %w", err)
 	}
 	var d dxgiDuplDesc
@@ -598,13 +673,18 @@ func (g *dxgiGrabber) duplicate() error {
 	if d.Rotation == rot90 || d.Rotation == rot270 {
 		w, h = th, tw
 	}
-	if g.w != 0 && (w != g.w || h != g.h) {
+	if g.w != 0 && (w != g.w || h != g.h || d.Rotation != g.rot) {
 		dup.release()
 		return fmt.Errorf("%s changed mode from %dx%d to %dx%d; start a new stream", g.device, g.w, g.h, w, h)
 	}
-	if g.stage != nil && (tw != g.tw || th != g.th) {
+	if tw != g.tw || th != g.th {
 		g.stage.release()
-		g.stage, g.have = nil, false
+		g.stage = nil
+		g.hwLast.release()
+		g.hwLast = nil
+		g.cursorStage.release()
+		g.cursorStage = nil
+		g.have = false
 	}
 	g.dup, g.w, g.h, g.tw, g.th, g.rot = dup, w, h, tw, th, d.Rotation
 	g.fresh = true
@@ -613,10 +693,10 @@ func (g *dxgiGrabber) duplicate() error {
 
 func (g *dxgiGrabber) size() (int, int) { return g.w, g.h }
 
-// grab returns once a new frame has arrived and the previous one went out at
-// least an interval ago, or when an interval passes with nothing new (then
-// the last frame goes out again).
-func (g *dxgiGrabber) grab(dst []byte) error {
+// next returns once a frame should go out: a new one arrived and the previous
+// went out at least an interval ago, or an interval passed with nothing new
+// (then the last frame goes out again).
+func (g *dxgiGrabber) next() error {
 	deadline := g.sent.Add(g.interval)
 	for !g.stop.Load() {
 		if g.dup == nil {
@@ -628,7 +708,7 @@ func (g *dxgiGrabber) grab(dst []byte) error {
 				// UAC, lock screen, mode switch: keep the stream alive
 				// with the last frame until the desktop is back.
 				if g.have && !time.Now().Before(deadline) {
-					return g.deliver(dst)
+					return nil
 				}
 				time.Sleep(min(50*time.Millisecond, max(time.Until(deadline), time.Millisecond)))
 				continue
@@ -645,7 +725,7 @@ func (g *dxgiGrabber) grab(dst []byte) error {
 		switch hresult(r) {
 		case hrWaitTimeout:
 			if g.have {
-				return g.deliver(dst)
+				return nil
 			}
 			continue
 		case hrAccessLost:
@@ -660,18 +740,288 @@ func (g *dxgiGrabber) grab(dst []byte) error {
 		res.release()
 		g.dup.call(vDuplReleaseFrame)
 		if err != nil {
+			if transient(err) {
+				// e.g. a desktop switch hit the cursor-shape read;
+				// recover the same way as an acquisition failure.
+				g.dup.release()
+				g.dup = nil
+				continue
+			}
 			return err
 		}
 		if g.have && !time.Now().Before(deadline) {
-			return g.deliver(dst)
+			return nil
 		}
 	}
 	return errInterrupted
 }
 
-// take copies the acquired desktop texture into the staging texture. A frame
-// without a present time is only a cursor update; the image is unchanged.
+func (g *dxgiGrabber) grab(dst []byte) error {
+	if err := g.next(); err != nil {
+		return err
+	}
+	return g.deliver(dst)
+}
+
+// updatePointer consumes the cursor metadata DXGI attaches to an acquired
+// frame. PointerPosition is relative to this output's top-left corner and is
+// the shape's top-left corner, not its hotspot.
+func (g *dxgiGrabber) updatePointer(info *dxgiFrameInfo) error {
+	if info.LastMouseUpdateTime == 0 {
+		return nil
+	}
+	g.cursor.x, g.cursor.y = int(info.PointerX), int(info.PointerY)
+	g.cursor.visible = info.PointerVisible != 0
+	if info.PointerShapeSize == 0 {
+		return nil
+	}
+	buf := make([]byte, int(info.PointerShapeSize))
+	var shape dxgiPointerShapeInfo
+	var required uint32
+	r := g.dup.call(vDuplGetPointerShape, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])), ptr(&required), ptr(&shape))
+	if err := hrErr(r); err != nil {
+		return fmt.Errorf("GetFramePointerShape: %w", err)
+	}
+	if int(required) > len(buf) {
+		return fmt.Errorf("GetFramePointerShape: required %d bytes with a %d byte buffer", required, len(buf))
+	}
+	height := int(shape.Height)
+	if shape.Type == pointerShapeMono {
+		height /= 2
+	}
+	if shape.Width == 0 || height <= 0 || shape.Pitch == 0 || int(shape.Pitch)*int(shape.Height) > len(buf) {
+		g.cursor.shape = nil
+		return nil
+	}
+	if shape.Type != g.cursor.kind || int(shape.Width) != g.cursor.width || height != g.cursor.height {
+		g.cursorStage.release()
+		g.cursorStage = nil
+	}
+	g.cursor.kind = shape.Type
+	g.cursor.width = int(shape.Width)
+	g.cursor.height = height
+	g.cursor.pitch = int(shape.Pitch)
+	g.cursor.shape = append(g.cursor.shape[:0], buf[:int(shape.Pitch)*int(shape.Height)]...)
+	return nil
+}
+
+// clip returns the cursor/screen intersection: x,y are screen coordinates,
+// and skipX/skipY are where that intersection starts in the cursor shape.
+func (c *dxgiCursor) clip(fw, fh int) (x, y, w, h, skipX, skipY int, ok bool) {
+	if !c.visible || len(c.shape) == 0 || c.width <= 0 || c.height <= 0 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	x0, y0 := max(c.x, 0), max(c.y, 0)
+	x1, y1 := min(c.x+c.width, fw), min(c.y+c.height, fh)
+	if x1 <= x0 || y1 <= y0 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return x0, y0, x1 - x0, y1 - y0, x0 - c.x, y0 - c.y, true
+}
+
+func blendChannel(src, dst byte, alpha uint32) byte {
+	return byte((uint32(src)*alpha + uint32(dst)*(255-alpha) + 127) / 255)
+}
+
+// compositeCursor alpha-blends, replaces, or XORs c over tightly pitched or
+// strided BGRA pixels. It implements the three DXGI pointer shape encodings;
+// monochrome and masked-color cursors inherently depend on the pixels behind
+// them, so compositing is done in software even on the GPU path (over only
+// the cursor-sized rectangle).
+func compositeCursor(dst []byte, stride, fw, fh int, c *dxgiCursor) {
+	x, y, cw, ch, skipX, skipY, ok := c.clip(fw, fh)
+	if !ok {
+		return
+	}
+	for row := 0; row < ch; row++ {
+		for col := 0; col < cw; col++ {
+			sx, sy := skipX+col, skipY+row
+			di := (y+row)*stride + (x+col)*4
+			if di+3 >= len(dst) {
+				return
+			}
+			switch c.kind {
+			case pointerShapeColor:
+				si := sy*c.pitch + sx*4
+				if si+3 >= len(c.shape) {
+					return
+				}
+				a := uint32(c.shape[si+3])
+				if a == 0 {
+					continue
+				}
+				if a == 255 {
+					dst[di], dst[di+1], dst[di+2] = c.shape[si], c.shape[si+1], c.shape[si+2]
+				} else {
+					dst[di] = blendChannel(c.shape[si], dst[di], a)
+					dst[di+1] = blendChannel(c.shape[si+1], dst[di+1], a)
+					dst[di+2] = blendChannel(c.shape[si+2], dst[di+2], a)
+				}
+				dst[di+3] = 255
+			case pointerShapeMaskedColor:
+				si := sy*c.pitch + sx*4
+				if si+3 >= len(c.shape) {
+					return
+				}
+				if c.shape[si+3] != 0 {
+					dst[di] ^= c.shape[si]
+					dst[di+1] ^= c.shape[si+1]
+					dst[di+2] ^= c.shape[si+2]
+				} else {
+					dst[di], dst[di+1], dst[di+2] = c.shape[si], c.shape[si+1], c.shape[si+2]
+				}
+				dst[di+3] = 255
+			case pointerShapeMono:
+				mask := byte(0x80 >> (sx % 8))
+				andI := sy*c.pitch + sx/8
+				xorI := (sy+c.height)*c.pitch + sx/8
+				if andI >= len(c.shape) || xorI >= len(c.shape) {
+					return
+				}
+				andSet := c.shape[andI]&mask != 0
+				xorSet := c.shape[xorI]&mask != 0
+				for chn := 0; chn < 3; chn++ {
+					if !andSet {
+						dst[di+chn] = 0
+					}
+					if xorSet {
+						dst[di+chn] ^= 0xff
+					}
+				}
+				dst[di+3] = 255
+			default:
+				return
+			}
+		}
+	}
+}
+
+// overlayCursorGPU composites the cursor into an encoder texture. The desktop
+// itself stays on the GPU; only the cursor-sized rectangle makes a readback
+// round trip because monochrome and masked-color cursor pixels are defined as
+// operations against the pixels underneath them.
+func (g *dxgiGrabber) overlayCursorGPU(dstTex *com, dstSubresource uintptr) error {
+	x, y, cw, ch, skipX, skipY, ok := g.cursor.clip(g.tw, g.th)
+	if !ok {
+		return nil
+	}
+	var desc d3d11Texture2DDesc
+	dstTex.call(vTexture2DGetDesc, ptr(&desc))
+	switch desc.Format {
+	case fmtB8G8R8A8, fmtB8G8R8X8, fmtB8G8R8A8sRGB:
+	default:
+		return fmt.Errorf("encoder texture format %d isn't 8-bit BGRA; cursor compositing can't run", desc.Format)
+	}
+	if g.cursorStage == nil {
+		desc.Width, desc.Height = uint32(g.cursor.width), uint32(g.cursor.height)
+		desc.MipLevels, desc.ArraySize, desc.SampleCount, desc.SampleQuality = 1, 1, 1, 0
+		desc.Usage, desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags = d3d11UsageStaging, 0, d3d11CPURead|d3d11CPUWrite, 0
+		if err := hrErr(g.fdev.call(vDeviceCreateTexture2D, ptr(&desc), 0, ptr(&g.cursorStage))); err != nil {
+			return fmt.Errorf("CreateTexture2D (cursor): %w", err)
+		}
+	}
+	screenBox := d3d11Box{Left: uint32(x), Top: uint32(y), Right: uint32(x + cw), Bottom: uint32(y + ch), Back: 1}
+	g.fctx.call(vContextCopySubregion, uintptr(unsafe.Pointer(g.cursorStage)), 0, uintptr(skipX), uintptr(skipY), 0, uintptr(unsafe.Pointer(dstTex)), dstSubresource, ptr(&screenBox))
+	var m d3d11Mapped
+	if err := hrErr(g.fctx.call(vContextMap, uintptr(unsafe.Pointer(g.cursorStage)), 0, d3d11MapReadWrite, 0, ptr(&m))); err != nil {
+		return fmt.Errorf("Map (cursor): %w", err)
+	}
+	pix := unsafe.Slice((*byte)(m.Data), int(m.RowPitch)*g.cursor.height)
+	local := g.cursor
+	local.x, local.y = 0, 0
+	compositeCursor(pix, int(m.RowPitch), g.cursor.width, g.cursor.height, &local)
+	g.fctx.call(vContextUnmap, uintptr(unsafe.Pointer(g.cursorStage)), 0)
+	cursorBox := d3d11Box{Left: uint32(skipX), Top: uint32(skipY), Right: uint32(skipX + cw), Bottom: uint32(skipY + ch), Back: 1}
+	g.fctx.call(vContextCopySubregion, uintptr(unsafe.Pointer(dstTex)), dstSubresource, uintptr(x), uintptr(y), 0, uintptr(unsafe.Pointer(g.cursorStage)), 0, ptr(&cursorBox))
+	return nil
+}
+
+// hw: zero copy goes to D3D11 encoders on the output's adapter. With
+// dxgi.zerocopy=0 the grabber reports no hw device, so encoders always take
+// the staging path.
+func (g *dxgiGrabber) hw() (av.HWType, string, av.PixFmt) {
+	if !g.zerocopy {
+		return av.CPU, "", 0
+	}
+	return av.D3D11, strconv.Itoa(g.adapter), av.BGRA
+}
+
+// bindHW moves the duplication onto the encoder's device. Only unscaled,
+// unrotated output can go straight into an encoder frame; anything else falls
+// back to the staging path.
+func (g *dxgiGrabber) bindHW(dev *av.HWDevice, w, h int) error {
+	if g.rot != rotIdentity {
+		return fmt.Errorf("rotated output (%d): encoding needs system memory frames", g.rot)
+	}
+	if w != g.tw || h != g.th {
+		return fmt.Errorf("no gpu scaler: %dx%d capture into %dx%d needs system memory frames", g.tw, g.th, w, h)
+	}
+	fdev := dev.D3D11Device()
+	if fdev == nil {
+		return errors.New("d3d11va device context has no device")
+	}
+	var fctx *com
+	(*com)(fdev).call(vDeviceImmediateCtx, ptr(&fctx))
+	if fctx == nil {
+		return errors.New("ID3D11Device::GetImmediateContext failed")
+	}
+	// DXGI rejects a second duplication of one output within a process, so the
+	// current dup has to go before the new one is created. If that fails the
+	// staging path re-duplicates on its own device at the next grab.
+	g.dup.release()
+	g.dup = nil
+	var dup *com
+	if err := hrErr(g.out1.call(vOutput1DuplicateOut, uintptr(fdev), ptr(&dup))); err != nil {
+		fctx.release()
+		return fmt.Errorf("DuplicateOutput on the encoder's device: %w", err)
+	}
+	g.dup = dup
+	g.fdev = (*com)(fdev) // not ours: the HWDevice owns the device
+	g.fctx = fctx         // ours to release (GetImmediateContext adds a ref)
+	g.hwMode = true
+	g.hwLast.release()
+	g.hwLast = nil
+	g.cursorStage.release()
+	g.cursorStage = nil
+	g.have, g.fresh = false, true
+	return nil
+}
+
+func (g *dxgiGrabber) unbindHW() {
+	g.hwMode = false
+	g.hwLast.release()
+	g.hwLast = nil
+	g.cursorStage.release()
+	g.cursorStage = nil
+	g.fctx.release()
+	g.fctx, g.fdev = nil, nil
+	// The dup was created on the encoder's device, which goes away with the
+	// encoder; the next grab re-duplicates on our own device.
+	g.dup.release()
+	g.dup = nil
+	g.have = false
+}
+
+// deliverHW copies the current frame into the encoder's D3D11 frame: a texture
+// pointer in data[0] and a slice index in data[1].
+func (g *dxgiGrabber) grabHW(f av.Frame) error {
+	if err := g.next(); err != nil {
+		return err
+	}
+	g.sent = time.Now()
+	dst := (*com)(f.Data(0))
+	subresource := uintptr(f.Data(1))
+	g.fctx.call(vContextCopySubregion, uintptr(unsafe.Pointer(dst)), subresource, 0, 0, 0, uintptr(unsafe.Pointer(g.hwLast)), 0, 0)
+	return g.overlayCursorGPU(dst, subresource)
+}
+
+// take copies the acquired desktop texture into the hold texture (staging for
+// the cpu path, hwLast for zero copy). A frame without a present time is only
+// a cursor update; the image is unchanged.
 func (g *dxgiGrabber) take(res *com, info *dxgiFrameInfo) error {
+	if err := g.updatePointer(info); err != nil {
+		return err
+	}
 	if info.LastPresentTime == 0 && !g.fresh {
 		return nil
 	}
@@ -680,7 +1030,11 @@ func (g *dxgiGrabber) take(res *com, info *dxgiFrameInfo) error {
 		return fmt.Errorf("desktop resource isn't a texture: %w", err)
 	}
 	defer tex.release()
-	if g.stage == nil {
+	dst, ctx, dev := &g.stage, g.ctx, g.dev
+	if g.hwMode {
+		dst, ctx, dev = &g.hwLast, g.fctx, g.fdev
+	}
+	if *dst == nil {
 		var d d3d11Texture2DDesc
 		tex.call(vTexture2DGetDesc, ptr(&d))
 		switch d.Format {
@@ -692,12 +1046,16 @@ func (g *dxgiGrabber) take(res *com, info *dxgiFrameInfo) error {
 			return fmt.Errorf("desktop texture is %dx%d, duplication says %dx%d", d.Width, d.Height, g.tw, g.th)
 		}
 		d.MipLevels, d.ArraySize, d.SampleCount, d.SampleQuality = 1, 1, 1, 0
-		d.Usage, d.BindFlags, d.CPUAccessFlags, d.MiscFlags = d3d11UsageStaging, 0, d3d11CPURead, 0
-		if err := hrErr(g.dev.call(vDeviceCreateTexture2D, ptr(&d), 0, ptr(&g.stage))); err != nil {
-			return fmt.Errorf("CreateTexture2D (staging): %w", err)
+		if g.hwMode {
+			d.Usage, d.BindFlags, d.CPUAccessFlags, d.MiscFlags = d3d11UsageDefault, 0, 0, 0
+		} else {
+			d.Usage, d.BindFlags, d.CPUAccessFlags, d.MiscFlags = d3d11UsageStaging, 0, d3d11CPURead, 0
+		}
+		if err := hrErr(dev.call(vDeviceCreateTexture2D, ptr(&d), 0, uintptr(unsafe.Pointer(dst)))); err != nil {
+			return fmt.Errorf("CreateTexture2D (hold): %w", err)
 		}
 	}
-	g.ctx.call(vContextCopyResource, uintptr(unsafe.Pointer(g.stage)), uintptr(unsafe.Pointer(tex)))
+	ctx.call(vContextCopyResource, uintptr(unsafe.Pointer(*dst)), uintptr(unsafe.Pointer(tex)))
 	g.have, g.fresh = true, false
 	return nil
 }
@@ -712,6 +1070,7 @@ func (g *dxgiGrabber) deliver(dst []byte) error {
 	pitch := int(m.RowPitch)
 	src := unsafe.Slice((*byte)(m.Data), pitch*(g.th-1)+g.tw*4)
 	packBGRA(dst, src, pitch, g.tw, g.th, g.rot)
+	compositeCursor(dst, g.w*4, g.w, g.h, &g.cursor)
 	return nil
 }
 
@@ -759,12 +1118,14 @@ func packBGRA(dst, src []byte, pitch, tw, th int, rot uint32) {
 func (g *dxgiGrabber) interrupt() { g.stop.Store(true) }
 
 func (g *dxgiGrabber) close() error {
+	g.unbindHW()
 	g.stage.release()
+	g.cursorStage.release()
 	g.dup.release()
 	g.ctx.release()
 	g.dev.release()
 	g.out1.release()
-	g.stage, g.dup, g.ctx, g.dev, g.out1 = nil, nil, nil, nil, nil
+	g.stage, g.cursorStage, g.dup, g.ctx, g.dev, g.out1 = nil, nil, nil, nil, nil, nil
 	if g.desk != 0 {
 		// CloseDesktop fails while this thread is still assigned to the desktop.
 		if g.orig != 0 {
