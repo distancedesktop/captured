@@ -45,6 +45,34 @@ func TestCopyXImage(t *testing.T) {
 	}
 }
 
+func TestCompositeXFixesCursor(t *testing.T) {
+	pixels := []uint64{100<<24 | 100<<16, 100<<24 | 100<<16, 100<<24 | 100<<16, 100<<24 | 100<<16}
+	ci := xFixesCursorImage{X: 1, Y: 1, Width: 2, Height: 2, XHot: 1, YHot: 1, Pixels: unsafe.Pointer(&pixels[0])}
+	dst := make([]byte, 4*4*4)
+	for i := 0; i < len(dst); i += 4 {
+		dst[i], dst[i+1], dst[i+2], dst[i+3] = 0, 0, 200, 255
+	}
+	compositeXFixesCursor(dst, 4, 4, &ci, 0, 0)
+	if got := dst[2]; got != 222 {
+		t.Fatalf("red channel = %d, want 222", got)
+	}
+	if got := dst[0]; got != 0 {
+		t.Fatalf("blue channel = %d, want 0", got)
+	}
+	if got := dst[3]; got != 255 {
+		t.Fatalf("alpha = %d, want 255", got)
+	}
+
+	ci.X, ci.Y = 0, 0
+	for i := 0; i < len(dst); i += 4 {
+		dst[i], dst[i+1], dst[i+2], dst[i+3] = 0, 0, 200, 255
+	}
+	compositeXFixesCursor(dst, 4, 4, &ci, 0, 0)
+	if got := dst[2]; got != 222 {
+		t.Fatalf("clipped cursor origin red channel = %d, want 222", got)
+	}
+}
+
 func TestX11Capture(t *testing.T) {
 	if os.Getenv("DISPLAY") == "" {
 		t.Skip("needs an X11 display")

@@ -8,10 +8,10 @@ Captures a display and encodes it in the same process. The Distance agent spawns
 
 | Pipeline | File | What it does |
 |---|---|---|
-| `kms_nvidia` | `kms_nvidia_linux.go` | Imports the NVIDIA scanout dma-buf into EGL, blits (and scales) it into a texture, copies that into a CUDA frame over CUDA-GL interop and hands it to NVENC. Nothing touches system memory. Falls back to `glReadPixels` for software encoders. Needs `CAP_SYS_ADMIN`. No cursor (it's on its own plane). |
+| `kms_nvidia` | `kms_nvidia_linux.go` | Imports the NVIDIA scanout dma-buf into EGL, blits (and scales) it into a texture, composites the DRM cursor plane (or the XFixes cursor when X is present), copies that into a CUDA frame over CUDA-GL interop and hands it to NVENC. Scanout pixels stay on the GPU. Falls back to `glReadPixels` for software encoders. Needs `CAP_SYS_ADMIN`. |
 | `pipewire_mutter` | `pipewire_mutter_linux.go` | GNOME Mutter ScreenCast → PipeWire → `gst-launch-1.0`. Cursor included. Frames only arrive when the screen changes. Run as the desktop user. |
 | `kms_linear` | `kms_linear_linux.go` | Maps a linear scanout buffer and copies it (virtio-gpu, simpledrm, some iGPUs). Refuses tiled buffers. |
-| `x11_xshm` | `x11_xshm_linux.go` | X11 root window (display 0), using MIT-SHM with an XGetImage fallback. Needs `DISPLAY` and X server authorization. Lower priority than KMS. No cursor. |
+| `x11_xshm` | `x11_xshm_linux.go` | X11 root window (display 0), using MIT-SHM with an XGetImage fallback. XFixes supplies the cursor, composited over the frame. Needs `DISPLAY` and X server authorization. Lower priority than KMS. |
 | `screencapturekit` | `screencapturekit_darwin.go` | macOS ScreenCaptureKit via sckit-go. |
 | `dxgi` | `dxgi_windows.go` | Windows DXGI Desktop Duplication. When the encoder takes D3D11 frames at the capture size (nvenc, amf, mf, qsv), the duplication moves onto the encoder's device and frames are copied GPU to GPU straight into it; scaled or rotated outputs fall back to a staging texture copy, and `video.options` `dxgi.zerocopy=0` forces that path. Cursor included. Repeats the last frame when the screen is idle and recreates the duplication on access loss (UAC, mode change, fullscreen). |
 
