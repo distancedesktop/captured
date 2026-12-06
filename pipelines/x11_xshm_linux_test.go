@@ -46,7 +46,7 @@ func TestCopyXImage(t *testing.T) {
 }
 
 func TestCompositeXFixesCursor(t *testing.T) {
-	pixels := []uint32{100<<24 | 100<<16, 100<<24 | 100<<16, 100<<24 | 100<<16, 100<<24 | 100<<16}
+	pixels := []uint64{100<<24 | 100<<16, 100<<24 | 100<<16, 100<<24 | 100<<16, 100<<24 | 100<<16}
 	ci := xFixesCursorImage{X: 1, Y: 1, Width: 2, Height: 2, XHot: 1, YHot: 1, Pixels: unsafe.Pointer(&pixels[0])}
 	dst := make([]byte, 4*4*4)
 	for i := 0; i < len(dst); i += 4 {

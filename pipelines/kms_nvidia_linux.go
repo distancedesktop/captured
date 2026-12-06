@@ -126,9 +126,11 @@ func (x *xCursorSource) upload(ci *xFixesCursorImage) bool {
 	if x.tex != 0 && x.serial == ci.CursorSerial && x.w == w && x.h == h {
 		return true
 	}
-	pixels := unsafe.Slice((*uint32)(ci.Pixels), w*h)
+	// XFixes pixels are C unsigned long: 8 bytes each on LP64, ARGB in the low word.
+	pixels := unsafe.Slice((*uint64)(ci.Pixels), w*h)
 	buf := make([]byte, w*h*4)
-	for i, p := range pixels {
+	for i, pl := range pixels {
+		p := uint32(pl)
 		buf[i*4] = byte(p >> 16)
 		buf[i*4+1] = byte(p >> 8)
 		buf[i*4+2] = byte(p)
@@ -369,7 +371,8 @@ func (g *kmsNvidiaGrabber) currentCursorPlane() (drmModePlane, bool) {
 	return p, true
 }
 
-func (g *kmsNvidiaGrabber) drawCursor(targetW, targetH int) {
+func (g *kmsNvidiaGrabber) drawCursor(target *gpuFB) {
+	targetW, targetH := target.w, target.h
 	if p, ok := g.currentCursorPlane(); ok {
 		cf, err := g.cursorFB(p.FbID)
 		if err == nil {
@@ -378,11 +381,14 @@ func (g *kmsNvidiaGrabber) drawCursor(targetW, targetH int) {
 			sy := float32(targetH) / float32(g.h)
 			x := float32(int32(p.CrtcX)) * sx
 			y := float32(int32(p.CrtcY)) * sy
+			// Importing the cursor framebuffer rebinds GL_FRAMEBUFFER.
+			glBindFramebuffer(glFramebuffer, target.fbo)
 			g.overlay.draw(cf.tex, x, y, float32(cf.w)*sx, float32(cf.h)*sy, float32(targetW), float32(targetH))
 			return
 		}
 		g.noteCursorError(err)
 	}
+	glBindFramebuffer(glFramebuffer, target.fbo)
 	if g.xcursor != nil && g.xcursor.draw(g.overlay, targetW, targetH, g.x, g.y, g.w, g.h) {
 		g.noteCursorError(nil)
 	}
@@ -399,7 +405,7 @@ func (g *kmsNvidiaGrabber) compositeScanout(src, target *gpuFB) error {
 	if e := glGetError(); e != 0 {
 		return fmt.Errorf("glBlitFramebuffer failed: 0x%x", e)
 	}
-	g.drawCursor(target.w, target.h)
+	g.drawCursor(target)
 	if e := glGetError(); e != 0 {
 		return fmt.Errorf("cursor composite failed: 0x%x", e)
 	}

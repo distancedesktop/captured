@@ -160,10 +160,11 @@ func compositeXFixesCursor(dst []byte, w, h int, ci *xFixesCursorImage, xoff, yo
 	if x0 >= x1 || y0 >= y1 {
 		return
 	}
-	pixels := unsafe.Slice((*uint32)(ci.Pixels), cw*ch)
+	// XFixes pixels are C unsigned long: 8 bytes each on LP64, ARGB in the low word.
+	pixels := unsafe.Slice((*uint64)(ci.Pixels), cw*ch)
 	for sy := y0; sy < y1; sy++ {
 		for sx := x0; sx < x1; sx++ {
-			p := pixels[sy*cw+sx]
+			p := uint32(pixels[sy*cw+sx])
 			a := p >> 24
 			if a == 0 {
 				continue
