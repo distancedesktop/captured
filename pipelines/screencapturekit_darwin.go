@@ -3,7 +3,7 @@
 package pipelines
 
 /*
-#cgo darwin LDFLAGS: -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Foundation
+#cgo darwin LDFLAGS: -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework Foundation
 #include "capsck_darwin.h"
 #include <stdlib.h>
 */
