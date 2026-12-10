@@ -87,8 +87,10 @@ func (p pipewirePortal) Probe(ctx context.Context) error {
 	}
 	// Check the plugin too, before any dialog: with gst-launch present but
 	// pipewiresrc missing, the user would approve capture and then get no frames.
-	if !gstHasElement(ctx, "pipewiresrc") {
-		return errors.New("the GStreamer pipewiresrc element is missing (gstreamer1.0-pipewire)")
+	for _, el := range gstElements {
+		if !gstHasElement(ctx, el.name) {
+			return fmt.Errorf("the GStreamer %s element is missing (%s)", el.name, el.pkg)
+		}
 	}
 	api, err := p.api()
 	if err != nil {
@@ -99,6 +101,15 @@ func (p pipewirePortal) Probe(ctx context.Context) error {
 	defer cancel()
 	_, err = portalCheck(ctx, api)
 	return err
+}
+
+// gstElements are what gstArgs uses, with the Debian/Ubuntu package that
+// ships each.
+var gstElements = []struct{ name, pkg string }{
+	{"pipewiresrc", "gstreamer1.0-pipewire"},
+	{"videoconvert", "gstreamer1.0-plugins-base"},
+	{"videoscale", "gstreamer1.0-plugins-base"},
+	{"fdsink", "gstreamer1.0-plugins-core"},
 }
 
 // gstHasElement reports whether gst-inspect-1.0 knows the element.

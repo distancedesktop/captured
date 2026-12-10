@@ -354,3 +354,23 @@ func TestGstHasElementMissing(t *testing.T) {
 		t.Fatal("unknown element reported present")
 	}
 }
+
+// Every element gstArgs names must be checked by Probe, or a machine missing
+// one would show the consent dialog and then capture nothing.
+func TestGstElementsCoverArgs(t *testing.T) {
+	args := strings.Join(gstArgs(1, 2, 2), " ")
+	for _, el := range gstElements {
+		if !strings.Contains(args, el.name) {
+			t.Errorf("gstElements lists %s but gstArgs doesn't use it", el.name)
+		}
+	}
+	for _, name := range []string{"pipewiresrc", "videoconvert", "videoscale", "fdsink"} {
+		found := false
+		for _, el := range gstElements {
+			found = found || el.name == name
+		}
+		if !found || !strings.Contains(args, name) {
+			t.Errorf("%s: used by gstArgs but not probed", name)
+		}
+	}
+}
