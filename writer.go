@@ -17,23 +17,30 @@ import (
 // Media records, back to back:
 //
 //	u32 BE  payload length
-//	u8      type: 0 video packet, 2 stream format (JSON)
-//	u8      flags: bit 0 keyframe
+//	u8      type: 0 video packet, 1 audio packet (Opus), 2 video stream
+//	        format (JSON), 3 audio stream format (JSON)
+//	u8      flags: bit 0 keyframe (every audio packet sets it)
 //	u16     reserved
 //	u64 BE  pts in microseconds
 //	payload
 //
 // A format record comes before the first packet of every session and again
 // whenever the stream is reconfigured. Video payloads are Annex B for
-// h264/hevc and OBU (low overhead) for av1, one access unit per record.
+// h264/hevc and OBU (low overhead) for av1, one access unit per record. An
+// audio payload is one Opus packet of 20 ms. Video and audio pts share one
+// clock (see README). Readers skip types they don't know by length, which is
+// why audio gets its own format type: a reader that only knows video never
+// mistakes it for a video format.
 const (
-	recVideo  = 0
-	recFormat = 2
+	recVideo       = 0
+	recAudio       = 1
+	recFormat      = 2
+	recAudioFormat = 3
 
 	flagKey = 1
 
 	headerLen = 16
-	queueLen  = 64
+	queueLen  = 128
 )
 
 func openMedia(spec string) (*os.File, error) {
@@ -55,14 +62,21 @@ func openMedia(spec string) (*os.File, error) {
 // reader falls behind, the queue fills and packets are dropped up to the next
 // keyframe, which gets requested right away, so a slow reader costs a
 // stutter instead of building latency.
+//
+// Audio shares the queue but not the policy: an Opus packet is decodable on
+// its own, so audio is never held back for a keyframe and a video drop never
+// discards it. When the queue is full an audio packet is dropped alone and
+// counted in audioDropped.
 type writer struct {
-	q       chan []byte
-	waitKey atomic.Bool
-	dropped atomic.Uint64
-	written atomic.Uint64
-	err     atomic.Value
-	onDrop  func()
-	pool    sync.Pool
+	q            chan []byte
+	mu           sync.Mutex // serializes enqueues, so drains can requeue audio in order
+	waitKey      atomic.Bool
+	dropped      atomic.Uint64 // video packets (and stale records) dropped
+	audioDropped atomic.Uint64
+	written      atomic.Uint64
+	err          atomic.Value
+	onDrop       func()
+	pool         sync.Pool
 }
 
 func newWriter(f *os.File) *writer {
@@ -94,28 +108,83 @@ func (w *writer) record(typ, flags byte, pts int64, payload []byte) []byte {
 	return append(b, payload...)
 }
 
-// format queues a format record. The previous session is already closed, so
-// anything still queued belongs to it. It never blocks: if the reader is
-// stuck, the old records go, since the new stream starts on a keyframe.
+// isAudio reports whether a queued record belongs to the audio stream.
+func isAudio(rec []byte) bool {
+	return rec[4] == recAudio || rec[4] == recAudioFormat
+}
+
+// format queues a video format record. The previous video session is already
+// closed, so any video still queued belongs to it. It never blocks: if the
+// reader is stuck, the old video records go, since the new stream starts on a
+// keyframe. Audio records are not part of that session and stay queued.
 func (w *writer) format(js []byte) {
 	rec := w.record(recFormat, 0, 0, js)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case w.q <- rec:
+		w.waitKey.Store(false)
+		return
+	default:
+	}
+	// Full. Drain once, keep the audio, and requeue at most cap-1 of it (the
+	// newest) so there is always room for the format record. Every enqueue
+	// holds w.mu, so nothing can refill the queue between the drain and the
+	// send; the reader only ever makes more room.
+	var keep [][]byte
+drain:
 	for {
 		select {
-		case w.q <- rec:
-			w.waitKey.Store(false)
-			return
-		default:
-		}
-	drain:
-		for {
-			select {
-			case <-w.q:
+		case old := <-w.q:
+			if isAudio(old) {
+				keep = append(keep, old)
+			} else {
 				w.dropped.Add(1)
-			default:
-				break drain
 			}
+		default:
+			break drain
 		}
 	}
+	if room := cap(w.q) - 1; len(keep) > room {
+		w.audioDropped.Add(uint64(len(keep) - room))
+		keep = keep[len(keep)-room:]
+	}
+	for _, k := range keep {
+		w.q <- k
+	}
+	w.q <- rec
+	w.waitKey.Store(false)
+}
+
+// audioFormat queues the audio format record. Like packets it is dropped, and
+// reported as an error, only when the queue is full; the audio session retries
+// by restarting, so it is not silently lost.
+func (w *writer) audioFormat(js []byte) error {
+	rec := w.record(recAudioFormat, 0, 0, js)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case w.q <- rec:
+		return nil
+	default:
+		return errors.New("media output is backed up")
+	}
+}
+
+// audioPacket queues one Opus packet. Called on the audio thread.
+func (w *writer) audioPacket(p av.Packet) error {
+	if e, _ := w.err.Load().(string); e != "" {
+		return errors.New("media output: " + e)
+	}
+	rec := w.record(recAudio, flagKey, p.PTS, p.Data)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case w.q <- rec:
+	default:
+		w.audioDropped.Add(1)
+	}
+	return nil
 }
 
 // packet copies p into the queue. Called on the capture thread.
@@ -134,8 +203,11 @@ func (w *writer) packet(p av.Packet) error {
 	if p.Key {
 		flags |= flagKey
 	}
+	rec := w.record(recVideo, flags, p.PTS, p.Data)
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	select {
-	case w.q <- w.record(recVideo, flags, p.PTS, p.Data):
+	case w.q <- rec:
 	default:
 		w.dropped.Add(1)
 		w.waitKey.Store(true)
