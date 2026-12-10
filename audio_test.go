@@ -86,6 +86,9 @@ func tempWriter(t *testing.T) (*writer, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Close before TempDir's cleanup (cleanups run last-in first-out):
+	// Windows can't remove a file that is still open.
+	t.Cleanup(func() { f.Close() })
 	return newWriter(f), path
 }
 
