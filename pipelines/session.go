@@ -72,6 +72,12 @@ type Config struct {
 	GOP      int // frames between keyframes, 0: only on request
 	Preset   string
 	Options  map[string]string
+	// ConsentTimeout bounds how long a pipeline may wait for the user to
+	// approve capture on the desktop (portal dialog). 0: the pipeline's default.
+	ConsentTimeout time.Duration
+	// Status, when set, is told about progress while Start blocks, e.g.
+	// StateWaitingForConsent. It may be called from any goroutine.
+	Status func(state, msg string)
 	// Sink gets every encoded packet on the capture thread. Data is only valid
 	// during the call.
 	Sink func(av.Packet) error

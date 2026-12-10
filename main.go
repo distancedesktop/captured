@@ -61,6 +61,10 @@ func list(ctx context.Context) {
 		}
 		fmt.Printf("%s:\n", p.Name())
 		for _, d := range ds {
+			if d.Width == 0 {
+				fmt.Printf("  %d %s (size known once started)\n", d.ID, d.Name)
+				continue
+			}
 			fmt.Printf("  %d %s %dx%d@%.2f +%d+%d\n", d.ID, d.Name, d.Width, d.Height, d.RefreshRate, d.X, d.Y)
 		}
 	}

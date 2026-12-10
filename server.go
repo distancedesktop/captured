@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"distancedesktop/captured/av"
 	"distancedesktop/captured/pipelines"
@@ -56,6 +57,12 @@ type server struct {
 	pipe  pipelines.Pipeline
 	sess  pipelines.Session
 	live  atomic.Pointer[pipelines.Session]
+
+	// While start blocks (a portal dialog can take a minute) these are read
+	// without mu so get and stop still work.
+	starting    atomic.Bool
+	startState  atomic.Value // string: pipelines.State*
+	startCancel atomic.Pointer[context.CancelFunc]
 }
 
 func newServer(ctx context.Context, out io.Writer, media *writer) *server {
@@ -97,9 +104,20 @@ func (s *server) serve(in io.Reader) {
 			s.send(rpcMsg{ID: json.RawMessage("null"), Error: &rpcError{-32700, err.Error()}})
 			continue
 		}
+		// get and stop stay responsive while a start waits for the user.
+		if req.Method == "get" || req.Method == "stop" {
+			go s.reply(req)
+			continue
+		}
+		s.reply(req)
+	}
+}
+
+func (s *server) reply(req rpcMsg) {
+	{
 		res, err := s.call(req.Method, req.Params)
 		if req.ID == nil {
-			continue
+			return
 		}
 		if err != nil {
 			code := -32000
@@ -108,7 +126,7 @@ func (s *server) serve(in io.Reader) {
 				code = re.Code
 			}
 			s.send(rpcMsg{ID: req.ID, Error: &rpcError{code, err.Error()}})
-			continue
+			return
 		}
 		if res == nil {
 			res = struct{}{}
@@ -150,6 +168,9 @@ func (s *server) call(method string, params json.RawMessage) (any, error) {
 		}
 		return s.get(changed)
 	case "stop":
+		if c := s.startCancel.Load(); c != nil {
+			(*c)()
+		}
 		s.stopSession()
 		return nil, nil
 	}
@@ -257,6 +278,8 @@ var props = map[string]property{
 	"video.options":   {def: map[string]string{}, restart: true, parse: strMap},
 	"video.bitrate": {def: int64(10_000_000), parse: num(100_000, 1_000_000_000),
 		live: func(s *server, v any) { s.sess.SetBitrate(v.(int64)) }},
+	// Seconds to wait for the user to approve capture on the desktop (portal dialog).
+	"portal.consent_timeout": {def: int64(60), restart: true, parse: num(1, 86400)},
 	// Write-only trigger: set it to true to get an IDR on the next frame.
 	"video.keyframe": {parse: func(raw json.RawMessage) (any, error) {
 		var b bool
@@ -300,6 +323,24 @@ func sessInfo(s *server) pipelines.Info {
 }
 
 func (s *server) get(keys []string) (map[string]any, error) {
+	if s.starting.Load() {
+		// start holds mu; answer what is known without it.
+		out := map[string]any{}
+		for _, k := range keys {
+			switch k {
+			case "state":
+				out[k] = s.startStateOr("starting")
+			case "stats.error":
+				out[k] = ""
+			default:
+				out[k] = nil
+			}
+		}
+		if len(keys) == 0 {
+			out["state"] = s.startStateOr("starting")
+		}
+		return out, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(keys) == 0 {
@@ -373,7 +414,10 @@ func (s *server) set(kv map[string]json.RawMessage, restart bool) ([]string, err
 	return changed, nil
 }
 
-func (s *server) choose(name string) (pipelines.Pipeline, error) {
+// candidates is the pipelines start should try, best first. A named pipeline
+// is the only candidate. auto is every pipeline whose probe passes, so a
+// failed or declined start (portal dialog) falls through to the next.
+func (s *server) candidates(name string) ([]pipelines.Pipeline, error) {
 	if name != "auto" {
 		p, err := pipelines.Get(name)
 		if err != nil {
@@ -382,16 +426,23 @@ func (s *server) choose(name string) (pipelines.Pipeline, error) {
 		if err := p.Probe(s.ctx); err != nil {
 			return nil, fmt.Errorf("%s: %w", p.Name(), err)
 		}
-		return p, nil
+		return []pipelines.Pipeline{p}, nil
 	}
-	p, skipped := pipelines.Auto(s.ctx)
+	ps, skipped := pipelines.Candidates(s.ctx)
 	for _, err := range skipped {
 		log.Printf("skipped %v", err)
 	}
-	if p == nil {
+	if len(ps) == 0 {
 		return nil, pipelines.ErrNoPipeline
 	}
-	return p, nil
+	return ps, nil
+}
+
+func (s *server) startStateOr(def string) string {
+	if v, ok := s.startState.Load().(string); ok && v != "" {
+		return v
+	}
+	return def
 }
 
 func (s *server) start() error {
@@ -399,32 +450,28 @@ func (s *server) start() error {
 	defer s.mu.Unlock()
 	s.stopLocked()
 
-	p, err := s.choose(s.props["pipeline"].(string))
+	cands, err := s.candidates(s.props["pipeline"].(string))
 	if err != nil {
 		return err
 	}
 	display := uint32(s.props["display"].(int64))
-	if display == 0 {
-		ds, err := p.ListDisplays(s.ctx)
-		if err != nil {
-			return err
-		}
-		if len(ds) == 0 {
-			return errors.New("no displays")
-		}
-		display = ds[0].ID
-	}
 	cfg := pipelines.Config{
-		FPS:      int(s.props["video.fps"].(int64)),
-		Width:    int(s.props["video.width"].(int64)),
-		Height:   int(s.props["video.height"].(int64)),
-		Codec:    s.props["video.codec"].(string),
-		Encoder:  s.props["video.encoder"].(string),
-		HWDevice: s.props["video.hw_device"].(string),
-		Bitrate:  s.props["video.bitrate"].(int64),
-		GOP:      int(s.props["video.gop"].(int64)),
-		Preset:   s.props["video.preset"].(string),
-		Options:  s.props["video.options"].(map[string]string),
+		FPS:            int(s.props["video.fps"].(int64)),
+		Width:          int(s.props["video.width"].(int64)),
+		Height:         int(s.props["video.height"].(int64)),
+		Codec:          s.props["video.codec"].(string),
+		Encoder:        s.props["video.encoder"].(string),
+		HWDevice:       s.props["video.hw_device"].(string),
+		Bitrate:        s.props["video.bitrate"].(int64),
+		GOP:            int(s.props["video.gop"].(int64)),
+		Preset:         s.props["video.preset"].(string),
+		Options:        s.props["video.options"].(map[string]string),
+		ConsentTimeout: time.Duration(s.props["portal.consent_timeout"].(int64)) * time.Second,
+		Status: func(state, msg string) {
+			s.startState.Store(state)
+			params, _ := json.Marshal(map[string]any{"state": state, "message": msg})
+			s.send(rpcMsg{Method: "state", Params: params})
+		},
 	}
 	// The format record has to go out before the first packet, but the
 	// encoder (and so the format) is only known once Start returns, so packets
@@ -434,10 +481,23 @@ func (s *server) start() error {
 		<-gate
 		return s.media.packet(pk)
 	}
-	sess, err := p.Start(s.ctx, display, cfg)
+	// The session's own context hangs off this one, so it is only cancelled on
+	// failure or once the session is over.
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.startState.Store(pipelines.StateStarting)
+	s.startCancel.Store(&cancel)
+	s.starting.Store(true)
+	defer func() {
+		s.starting.Store(false)
+		s.startCancel.Store(nil)
+		s.startState.Store("")
+	}()
+	p, sess, err := pipelines.StartFirst(ctx, cands, display, cfg)
 	if err != nil {
-		return fmt.Errorf("%s: %w", p.Name(), err)
+		cancel()
+		return err
 	}
+	go func() { <-sess.Done(); cancel() }()
 	info := sess.Info()
 	js, _ := json.Marshal(map[string]any{
 		"codec": cfg.Codec, "encoder": info.Encoder, "hw": info.HW, "pipeline": p.Name(),
