@@ -3,7 +3,7 @@
 package av
 
 /*
-#cgo pkg-config: libavcodec libavutil libswscale
+#cgo pkg-config: libavcodec libavutil libswscale libswresample
 #include "av.h"
 #include <stdlib.h>
 */

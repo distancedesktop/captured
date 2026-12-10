@@ -13,7 +13,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"distancedesktop/captured/audio"
 	"distancedesktop/captured/av"
 	"distancedesktop/captured/pipelines"
 )
@@ -22,14 +24,14 @@ import (
 //
 // Methods:
 //
-//	list             pipelines (with probe result and displays) and encoders
+//	list             pipelines (with probe result and displays), encoders and audio devices
 //	get   [keys]     property values; no params means all of them
 //	set   {k: v}     change properties; returns the new values
 //	start {k: v}     set, then start streaming
 //	stop             stop streaming
 //
-// Notification from captured: "stopped" {"error": "..."} when a stream ends
-// on its own.
+// Notifications from captured: "stopped" {"error": "..."} when the video stream
+// ends on its own, "audio_stopped" {"error": "..."} when audio does.
 type rpcMsg struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -56,10 +58,18 @@ type server struct {
 	pipe  pipelines.Pipeline
 	sess  pipelines.Session
 	live  atomic.Pointer[pipelines.Session]
+
+	// Audio runs on its own, so video can restart under it. Both are stamped
+	// against epoch: it is set when streaming begins from idle and kept while
+	// either stream is up.
+	audio     *audioSession
+	audioErr  string // why the last audio session ended on its own
+	epoch     time.Time
+	openAudio func(device string) (audio.Source, error)
 }
 
 func newServer(ctx context.Context, out io.Writer, media *writer) *server {
-	s := &server{ctx: ctx, media: media, out: json.NewEncoder(out), props: map[string]any{}}
+	s := &server{ctx: ctx, media: media, out: json.NewEncoder(out), props: map[string]any{}, openAudio: audio.Open}
 	for k, p := range props {
 		if p.def != nil {
 			s.props[k] = p.def
@@ -179,7 +189,13 @@ func (s *server) list() any {
 	for _, c := range codecs {
 		encs[c] = av.Candidates(c)
 	}
-	return map[string]any{"pipelines": ps, "encoders": encs}
+	au := map[string]any{"encoders": av.OpusEncoders()}
+	if devs, err := audio.Devices(); err != nil {
+		au["error"] = err.Error()
+	} else {
+		au["devices"] = devs
+	}
+	return map[string]any{"pipelines": ps, "encoders": encs, "audio": au}
 }
 
 // property describes one key. Changing a restart property while streaming
@@ -187,7 +203,9 @@ func (s *server) list() any {
 type property struct {
 	def      any
 	readonly bool
-	restart  bool
+	restart  bool // restarts video (and audio, which shares nothing with it, stays up)
+	audio    bool // restarts only the audio session
+	noall    bool // left out of get with no keys: costs a round trip
 	parse    func(json.RawMessage) (any, error)
 	live     func(s *server, v any) // applies to a running session
 	read     func(s *server) any    // computed value
@@ -239,7 +257,7 @@ func (s *server) stats() pipelines.Stats {
 var props = map[string]property{
 	"version": {readonly: true, read: func(*server) any { return version }},
 	"state": {readonly: true, read: func(s *server) any {
-		if s.sess != nil {
+		if s.sess != nil || s.audio != nil {
 			return "streaming"
 		}
 		return "idle"
@@ -270,6 +288,32 @@ var props = map[string]property{
 		}
 	}},
 
+	// Desktop audio, Opus. The session is separate from video: changing these
+	// never restarts it, and it keeps running while video restarts.
+	"audio.enabled": {def: false, parse: boolean, audio: true},
+	"audio.device":  {def: "", parse: str(), audio: true},
+	"audio.bitrate": {def: int64(128_000), parse: num(6_000, 510_000), audio: true},
+
+	"audio.active_device": {readonly: true, read: func(s *server) any {
+		if s.audio == nil {
+			return nil
+		}
+		return s.audio.device
+	}},
+	"audio.active_encoder": {readonly: true, read: func(s *server) any {
+		if s.audio == nil {
+			return nil
+		}
+		return s.audio.encoder
+	}},
+	"audio.devices": {readonly: true, noall: true, read: func(*server) any {
+		devs, err := audio.Devices()
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return devs
+	}},
+
 	"video.active_pipeline": {readonly: true, read: func(s *server) any {
 		if s.pipe == nil {
 			return nil
@@ -290,6 +334,27 @@ var props = map[string]property{
 	"stats.encode_max_ms":  {readonly: true, read: func(s *server) any { return s.stats().EncodeMaxMs }},
 	"stats.dropped":        {readonly: true, read: func(s *server) any { return s.media.dropped.Load() }},
 	"stats.error":          {readonly: true, read: func(s *server) any { return s.stats().Err }},
+
+	"stats.audio_packets": {readonly: true, read: func(s *server) any { return s.audioStat(func(a *audioSession) any { return a.packets.Load() }) }},
+	"stats.audio_bitrate": {readonly: true, read: func(s *server) any { return s.audioStat(func(a *audioSession) any { return a.bitrate.Load() }) }},
+	"stats.audio_resyncs": {readonly: true, read: func(s *server) any { return s.audioStat(func(a *audioSession) any { return a.resyncs.Load() }) }},
+	"stats.audio_dropped": {readonly: true, read: func(s *server) any { return s.media.audioDropped.Load() }},
+	"stats.audio_error":   {readonly: true, read: func(s *server) any { return s.audioErr }},
+}
+
+func (s *server) audioStat(f func(*audioSession) any) any {
+	if s.audio == nil {
+		return 0
+	}
+	return f(s.audio)
+}
+
+func boolean(r json.RawMessage) (any, error) {
+	var v bool
+	if err := json.Unmarshal(r, &v); err != nil {
+		return nil, errors.New("want true or false")
+	}
+	return v, nil
 }
 
 func sessInfo(s *server) pipelines.Info {
@@ -304,7 +369,7 @@ func (s *server) get(keys []string) (map[string]any, error) {
 	defer s.mu.Unlock()
 	if len(keys) == 0 {
 		for k, p := range props {
-			if p.readonly || p.def != nil {
+			if (p.readonly && !p.noall) || p.def != nil {
 				keys = append(keys, k)
 			}
 		}
@@ -314,8 +379,6 @@ func (s *server) get(keys []string) (map[string]any, error) {
 	for _, k := range keys {
 		p, ok := props[k]
 		switch {
-		case !ok && strings.HasPrefix(k, "audio."):
-			return nil, &rpcError{-32602, k + ": audio is not supported yet"}
 		case !ok:
 			return nil, &rpcError{-32602, "unknown property " + k}
 		case p.read != nil:
@@ -335,8 +398,6 @@ func (s *server) set(kv map[string]json.RawMessage, restart bool) ([]string, err
 	for k, raw := range kv {
 		p, ok := props[k]
 		switch {
-		case !ok && strings.HasPrefix(k, "audio."):
-			return nil, &rpcError{-32602, k + ": audio is not supported yet"}
 		case !ok:
 			return nil, &rpcError{-32602, "unknown property " + k}
 		case p.readonly:
@@ -349,7 +410,7 @@ func (s *server) set(kv map[string]json.RawMessage, restart bool) ([]string, err
 		vals[k] = v
 	}
 	s.mu.Lock()
-	needRestart := false
+	needRestart, needAudio := false, false
 	var changed []string
 	for k, v := range vals {
 		p := props[k]
@@ -357,6 +418,7 @@ func (s *server) set(kv map[string]json.RawMessage, restart bool) ([]string, err
 			s.props[k] = v
 			changed = append(changed, k)
 		}
+		needAudio = needAudio || p.audio
 		if s.sess != nil {
 			if p.live != nil {
 				p.live(s, v)
@@ -370,7 +432,77 @@ func (s *server) set(kv map[string]json.RawMessage, restart bool) ([]string, err
 	if restart && needRestart {
 		return changed, s.start()
 	}
+	if restart && needAudio {
+		return changed, s.applyAudio(true)
+	}
 	return changed, nil
+}
+
+// applyAudio makes the audio session match the properties: running when
+// audio.enabled and something is streaming, stopped otherwise. restart reopens
+// a running session (the device or bitrate changed). Video is untouched.
+func (s *server) applyAudio(restart bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.audio != nil && s.audio.err() != "" {
+		s.audio = nil
+	}
+	if !s.props["audio.enabled"].(bool) {
+		s.stopAudioLocked()
+		return nil
+	}
+	if s.sess == nil && s.audio == nil {
+		return nil // idle: audio starts with the next start
+	}
+	if s.audio != nil && !restart {
+		return nil
+	}
+	s.stopAudioLocked()
+	return s.startAudioLocked()
+}
+
+func (s *server) startAudioLocked() error {
+	a, err := startAudio(s.ctx, audioConfig{
+		Device:  s.props["audio.device"].(string),
+		Bitrate: s.props["audio.bitrate"].(int64),
+		Epoch:   s.epoch,
+	}, s.openAudio, s.media)
+	if err != nil {
+		s.audioErr = err.Error()
+		return fmt.Errorf("audio: %w", err)
+	}
+	s.audioErr = ""
+	s.audio = a
+	go s.watchAudio(a)
+	return nil
+}
+
+func (s *server) stopAudioLocked() {
+	if s.audio != nil {
+		a := s.audio
+		s.audio = nil
+		a.Close()
+	}
+}
+
+func (s *server) watchAudio(a *audioSession) {
+	<-a.Done()
+	s.mu.Lock()
+	mine := s.audio == a
+	if mine {
+		s.audio = nil
+		s.audioErr = a.err()
+	}
+	s.mu.Unlock()
+	if mine {
+		msg := a.err()
+		if msg == "" {
+			msg = "audio ended"
+		}
+		log.Printf("audio stopped: %s", msg)
+		params, _ := json.Marshal(map[string]any{"error": msg})
+		s.send(rpcMsg{Method: "audio_stopped", Params: params})
+	}
 }
 
 func (s *server) choose(name string) (pipelines.Pipeline, error) {
@@ -397,8 +529,49 @@ func (s *server) choose(name string) (pipelines.Pipeline, error) {
 func (s *server) start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stopLocked()
+	s.stopVideoLocked()
+	// Audio that is running with the current settings carries on through a
+	// video restart.
+	if s.audio != nil && (s.audio.err() != "" || !s.audioCurrent()) {
+		s.stopAudioLocked()
+	}
+	// pts zero is when streaming began. A video restart under running audio
+	// keeps the epoch, so the two streams stay on one timeline.
+	openedAudio := false
+	if s.audio == nil {
+		s.epoch = time.Now()
+		if s.props["audio.enabled"].(bool) {
+			// Audio that won't open doesn't stop video: it is reported like
+			// any other audio failure, and audio.enabled stays set so the next
+			// start or set tries again.
+			if err := s.startAudioLocked(); err != nil {
+				log.Printf("%v", err)
+				params, _ := json.Marshal(map[string]any{"error": err.Error()})
+				s.send(rpcMsg{Method: "audio_stopped", Params: params})
+			}
+			openedAudio = s.audio != nil
+		}
+	}
+	if err := s.startVideoLocked(); err != nil {
+		// A start that fails must not leave desktop audio streaming. Audio
+		// that was already running before this request is not ours to stop.
+		if openedAudio {
+			s.stopAudioLocked()
+		}
+		return err
+	}
+	return nil
+}
 
+// audioCurrent reports whether the running audio session was started with the
+// properties as they are now.
+func (s *server) audioCurrent() bool {
+	return s.props["audio.enabled"].(bool) &&
+		s.audio.cfg.Device == s.props["audio.device"].(string) &&
+		s.audio.cfg.Bitrate == s.props["audio.bitrate"].(int64)
+}
+
+func (s *server) startVideoLocked() error {
 	p, err := s.choose(s.props["pipeline"].(string))
 	if err != nil {
 		return err
@@ -425,6 +598,7 @@ func (s *server) start() error {
 		GOP:      int(s.props["video.gop"].(int64)),
 		Preset:   s.props["video.preset"].(string),
 		Options:  s.props["video.options"].(map[string]string),
+		Epoch:    s.epoch,
 	}
 	// The format record has to go out before the first packet, but the
 	// encoder (and so the format) is only known once Start returns, so packets
@@ -440,7 +614,7 @@ func (s *server) start() error {
 	}
 	info := sess.Info()
 	js, _ := json.Marshal(map[string]any{
-		"codec": cfg.Codec, "encoder": info.Encoder, "hw": info.HW, "pipeline": p.Name(),
+		"kind": "video", "codec": cfg.Codec, "encoder": info.Encoder, "hw": info.HW, "pipeline": p.Name(),
 		"display": display, "width": info.Width, "height": info.Height, "fps": cfg.FPS,
 	})
 	s.media.format(js)
@@ -478,6 +652,11 @@ func (s *server) stopSession() {
 }
 
 func (s *server) stopLocked() {
+	s.stopVideoLocked()
+	s.stopAudioLocked()
+}
+
+func (s *server) stopVideoLocked() {
 	if s.sess != nil {
 		sess := s.sess
 		s.sess, s.pipe = nil, nil

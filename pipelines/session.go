@@ -72,6 +72,11 @@ type Config struct {
 	GOP      int // frames between keyframes, 0: only on request
 	Preset   string
 	Options  map[string]string
+	// Epoch is the instant pts 0 refers to. Frame pts is the time the frame was
+	// grabbed minus Epoch, so a caller that shares one epoch with another stream
+	// (audio) gets timestamps it can line up. Zero: pts counts from the start
+	// of this session.
+	Epoch time.Time
 	// Sink gets every encoded packet on the capture thread. Data is only valid
 	// during the call.
 	Sink func(av.Packet) error
@@ -353,6 +358,10 @@ func (s *session) run(ctx context.Context, g grabber, enc *encoder, paced bool) 
 		tick = t.C
 	}
 	start := time.Now()
+	epoch := s.cfg.Epoch
+	if epoch.IsZero() {
+		epoch = start
+	}
 	bitrate := s.bitrate.Load()
 	var capSum, encSum, encMax time.Duration
 	var frames, winFrames uint64
@@ -396,7 +405,14 @@ func (s *session) run(ctx context.Context, g grabber, enc *encoder, paced bool) 
 			return err
 		}
 		t1 := time.Now()
-		if err := enc.Encode(f, t0.Sub(start).Microseconds(), sink); err != nil {
+		// A pulled grab blocks until the screen changes, so the frame belongs to
+		// the time it arrived. A paced grab returns at once with the current
+		// image; stamp that from the start of the tick.
+		stamp := t0
+		if !paced {
+			stamp = t1
+		}
+		if err := enc.Encode(f, stamp.Sub(epoch).Microseconds(), sink); err != nil {
 			return err
 		}
 		t2 := time.Now()

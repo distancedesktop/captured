@@ -3,6 +3,10 @@
 // and captured's CPU use.
 //
 //	capbench -captured ./captured -duration 10s -set video.fps=60 -set video.encoder=h264_nvenc -o out.h264
+//
+// With audio.enabled (or -audio-o) it also reports the Opus packets: count,
+// bitrate, arrival gaps and pts spacing. -audio-o writes them as an Ogg Opus
+// file.
 package main
 
 import (
@@ -30,6 +34,7 @@ var (
 	bin       = flag.String("captured", "./captured", "captured binary")
 	duration  = flag.Duration("duration", 10*time.Second, "how long to stream")
 	out       = flag.String("o", "", "write the raw bitstream here")
+	audioOut  = flag.String("audio-o", "", "write the Opus audio as an Ogg file here (turns audio.enabled on)")
 	bitrateAt = flag.String("bitrate-at", "", "change video.bitrate mid run: <time>=<bps>, e.g. 5s=2000000")
 	sets      kv
 )
@@ -120,6 +125,11 @@ func main() {
 		params[k] = json.RawMessage(v)
 	}
 
+	if *audioOut != "" {
+		if _, ok := params["audio.enabled"]; !ok {
+			params["audio.enabled"] = json.RawMessage("true")
+		}
+	}
 	mr, mw, err := os.Pipe()
 	if err != nil {
 		log.Fatal(err)
@@ -146,11 +156,23 @@ func main() {
 		dump = f
 	}
 
+	var ogg *oggWriter
+	if *audioOut != "" {
+		f, err := os.Create(*audioOut)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer f.Close()
+		ogg = &oggWriter{w: f, serial: uint32(time.Now().UnixNano())}
+	}
+
 	var mu sync.Mutex
 	var arrivals []time.Time
 	var bytes int64
 	var keys int
 	var formats []string
+	var aud audioStats
+	var firstVideoPTS int64 = -1
 	go func() {
 		hdr := make([]byte, 16)
 		for {
@@ -167,7 +189,30 @@ func main() {
 			switch hdr[4] {
 			case 2:
 				formats = append(formats, string(buf))
+			case 3:
+				formats = append(formats, string(buf))
+				if ogg != nil {
+					var f struct{ Extradata []byte }
+					if json.Unmarshal(buf, &f) == nil && len(f.Extradata) > 0 {
+						if err := ogg.start(f.Extradata); err != nil {
+							log.Printf("audio dump: %v", err)
+							ogg = nil
+						}
+					}
+				}
+			case 1:
+				pts := int64(binary.BigEndian.Uint64(hdr[8:]))
+				aud.add(now, pts, int(n))
+				if ogg != nil && ogg.seq > 0 {
+					if err := ogg.packet(buf); err != nil {
+						log.Printf("audio dump: %v", err)
+						ogg = nil
+					}
+				}
 			case 0:
+				if firstVideoPTS < 0 {
+					firstVideoPTS = int64(binary.BigEndian.Uint64(hdr[8:]))
+				}
 				arrivals = append(arrivals, now)
 				bytes += int64(n)
 				if hdr[5]&1 != 0 {
@@ -197,7 +242,8 @@ func main() {
 	}
 	time.Sleep(*duration)
 	cpu1, wall1 := cpuTime(cmd.Process.Pid), time.Now()
-	stats, _ := r.call("get", []string{"stats.fps", "stats.capture_avg_ms", "stats.encode_avg_ms", "stats.encode_max_ms", "stats.dropped", "stats.bitrate", "video.active_encoder", "video.hw", "video.size"})
+	stats, _ := r.call("get", []string{"stats.fps", "stats.capture_avg_ms", "stats.encode_avg_ms", "stats.encode_max_ms", "stats.dropped", "stats.bitrate", "video.active_encoder", "video.hw", "video.size",
+		"audio.active_device", "audio.active_encoder", "stats.audio_packets", "stats.audio_bitrate", "stats.audio_dropped", "stats.audio_resyncs", "stats.audio_error"})
 	r.call("stop", nil)
 	stdin.Close()
 	cmd.Wait()
@@ -206,8 +252,9 @@ func main() {
 	defer mu.Unlock()
 	fmt.Printf("formats: %s\n", strings.Join(formats, " "))
 	fmt.Printf("captured: %s\n", stats)
+	aud.report(firstVideoPTS)
 	if len(arrivals) < 2 {
-		fmt.Println("no packets")
+		fmt.Println("no video packets")
 		return
 	}
 	span := arrivals[len(arrivals)-1].Sub(arrivals[0]).Seconds()
