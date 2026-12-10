@@ -76,9 +76,15 @@ func TestOpusEncode(t *testing.T) {
 			if pts[0] != start {
 				t.Fatalf("first pts %d, want %d", pts[0], start)
 			}
+			// The first packet carries the encoder delay's worth of priming.
+			first := int64(OpusFrameUs) - int64(e.delay)*1_000_000/OpusRate
 			for i := 1; i < len(pts); i++ {
-				if pts[i]-pts[i-1] != OpusFrameUs {
-					t.Fatalf("pts step %d at %d", pts[i]-pts[i-1], i)
+				want := int64(OpusFrameUs)
+				if i == 1 {
+					want = first
+				}
+				if d := pts[i] - pts[i-1]; d < want-1 || d > want+1 {
+					t.Fatalf("pts step %d at %d, want %d", d, i, want)
 				}
 			}
 			if bps := bytes * 8 / 2; bps < 40000 || bps > 130000 {
@@ -106,14 +112,81 @@ func TestOpusDiscontinuity(t *testing.T) {
 	if err := e.Encode(sinePCM(960, 2, 48000, 440, F32, 0), 1_530_000, emit); err != nil {
 		t.Fatal(err)
 	}
-	want := []int64{1_000_000, 1_020_000, 1_530_000}
-	if len(pts) != len(want) {
-		t.Fatalf("pts %v, want %v", pts, want)
+	if len(pts) != 3 || pts[0] != 1_000_000 || pts[2] != 1_530_000 {
+		t.Fatalf("pts %v", pts)
 	}
-	for i := range want {
-		if pts[i] != want[i] {
-			t.Fatalf("pts %v, want %v", pts, want)
+	d := int64(e.delay) * 1_000_000 / OpusRate
+	if w := int64(1_020_000) - d; pts[1] < w-1 || pts[1] > w+1 {
+		t.Fatalf("second pts %d, want %d", pts[1], w)
+	}
+}
+
+// The native encoder takes 2.5 ms frames and groups them into 20 ms packets.
+func TestOpusNative(t *testing.T) {
+	if !Available("opus") {
+		t.Skip("no native opus encoder")
+	}
+	e, err := OpenOpus(OpusConfig{Encoder: "opus", Rate: 48000, Channels: 2, Format: S16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.Name != "opus" {
+		t.Fatalf("encoder %s", e.Name)
+	}
+	var pts []int64
+	total := 0
+	for total < 48000 {
+		at := 2_000_000 + int64(total)*1_000_000/48000
+		if err := e.Encode(sinePCM(480, 2, 48000, 440, S16, total), at, func(p Packet) error { pts = append(pts, p.PTS); return nil }); err != nil {
+			t.Fatal(err)
 		}
+		total += 480
+	}
+	if len(pts) < 48 || pts[0] != 2_000_000 {
+		t.Fatalf("%d packets, first %v", len(pts), pts[:1])
+	}
+	for i := 2; i < len(pts); i++ {
+		if d := pts[i] - pts[i-1]; d < OpusFrameUs-1 || d > OpusFrameUs+1 {
+			t.Fatalf("step %d at %d", d, i)
+		}
+	}
+}
+
+// Steady drift either way keeps pts strictly increasing, and each packet
+// starts after the previous one's captured audio ends.
+func TestOpusDrift(t *testing.T) {
+	needOpus(t)
+	for _, tc := range []struct {
+		name string
+		step int64 // µs between 480-sample chunks (10000 is exact)
+	}{{"fast device", 9_997}, {"slow device", 10_003}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := OpenOpus(OpusConfig{Rate: 48000, Channels: 2, Format: S16})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			var pts []int64
+			emit := func(p Packet) error { pts = append(pts, p.PTS); return nil }
+			at := int64(1_000_000)
+			// 490 s of audio: far more than the 10 ms drift threshold, with
+			// chunks that leave partial packets in the FIFO (7 ms).
+			for i := 0; i < 70000; i++ {
+				if err := e.Encode(sinePCM(336, 2, 48000, 440, S16, i*336), at, emit); err != nil {
+					t.Fatal(err)
+				}
+				at += tc.step * 336 / 480
+			}
+			if len(pts) < 24000 {
+				t.Fatalf("only %d packets", len(pts))
+			}
+			for i := 1; i < len(pts); i++ {
+				if pts[i] <= pts[i-1] {
+					t.Fatalf("pts %d then %d at packet %d", pts[i-1], pts[i], i)
+				}
+			}
+		})
 	}
 }
 

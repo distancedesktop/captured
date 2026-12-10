@@ -17,7 +17,8 @@ typedef struct cap_opus {
 	int conv_cap;   // samples per channel conv holds
 	enum AVSampleFormat in_fmt, enc_fmt;
 	int in_ch;
-	int frame_size; // samples per channel per packet
+	int frame_size; // samples per channel the encoder takes per send (libopus: a whole packet; native opus: 120)
+	int delay;      // encoder delay in samples (initial_padding)
 } cap_opus;
 
 // in_fmt: 0 interleaved s16, 1 interleaved f32 (native endian).
@@ -26,8 +27,8 @@ int cap_opus_open(cap_opus *e, const char *name, int in_rate, int in_ch, int in_
 // number of 48 kHz samples queued, or <0.
 int cap_opus_write(cap_opus *e, const uint8_t *pcm, int nb);
 int cap_opus_queued(cap_opus *e);
-// cap_opus_pad fills the queue with silence up to a whole frame.
-int cap_opus_pad(cap_opus *e);
+// cap_opus_pad queues n samples of silence.
+int cap_opus_pad(cap_opus *e, int n);
 // cap_opus_send sends one frame_size block to the encoder: 1 sent, 0 not enough queued, <0 error.
 int cap_opus_send(cap_opus *e);
 // cap_opus_recv: 1 = packet in e->pkt, 0 = needs more input, <0 error.

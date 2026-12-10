@@ -45,16 +45,29 @@ type OpusConfig struct {
 
 // OpusEncoder resamples and converts PCM and encodes it as Opus. libopus
 // reads its bitrate once at open, so a new bitrate means a new encoder.
+//
+// Time is kept by counting 48 kHz samples. A segment starts at origin (µs, the
+// capture time of its first sample) and runs until a discontinuity. The
+// encoder delays its input by delay samples, so the packet that starts at
+// stream position p holds captured audio from p-delay on: that is its pts. The
+// first packet of a segment holds only the audio from origin on, and is
+// stamped origin.
 type OpusEncoder struct {
 	e       C.cap_opus
 	Name    string
 	cfg     OpusConfig
-	frameSz int
+	frameSz int // samples per send to the encoder (a divisor of opusPacket)
+	delay   int // encoder delay, samples
 	started bool
-	next    int64   // pts (µs) of the first queued, unsent sample
-	queued  int     // samples queued but not yet sent
-	pts     []int64 // pts of frames sent and not yet received
+	origin  int64 // µs, capture time of the segment's first sample
+	fed     int64 // captured samples accepted in this segment
+	queued  int   // samples in the FIFO, not yet sent
+	out     int64 // stream samples emitted as packets in this segment
+	last    int64 // pts of the last packet emitted, valid when sent
+	sent    bool
 }
+
+const opusPacket = OpusRate / 50 // samples in one 20 ms packet
 
 // OpusEncoders lists the Opus encoders this libav build has, best first.
 func OpusEncoders() []string {
@@ -94,7 +107,9 @@ func OpenOpus(cfg OpusConfig) (*OpusEncoder, error) {
 }
 
 func openOpus(name string, cfg OpusConfig) (*OpusEncoder, error) {
-	opts := map[string]string{"application": "audio", "frame_duration": "20", "vbr": "constrained"}
+	// libopus: 20 ms frames. The native encoder ignores these and buffers up to
+	// opus_delay ms of frames per packet, so ask for exactly 20.
+	opts := map[string]string{"application": "audio", "frame_duration": "20", "vbr": "constrained", "opus_delay": "20"}
 	for k, v := range cfg.Options {
 		opts[k] = v
 	}
@@ -114,10 +129,14 @@ func openOpus(name string, cfg OpusConfig) (*OpusEncoder, error) {
 		C.cap_opus_close(&enc.e)
 		return nil, avErr(name, ret)
 	}
+	// libopus takes a whole 20 ms packet per frame; the native encoder takes
+	// 2.5 ms frames and groups them into packets itself. Either way the output
+	// packets must be 20 ms: that is checked on every packet (drain).
 	enc.frameSz = int(enc.e.frame_size)
-	if enc.frameSz*1000000/OpusRate != OpusFrameUs {
+	enc.delay = int(enc.e.delay)
+	if enc.frameSz <= 0 || opusPacket%enc.frameSz != 0 || enc.delay < 0 || enc.delay >= opusPacket {
 		C.cap_opus_close(&enc.e)
-		return nil, fmt.Errorf("%s: frame size is %d samples, want %d", name, enc.frameSz, OpusRate/50)
+		return nil, fmt.Errorf("%s: unusable frame size %d / delay %d", name, enc.frameSz, enc.delay)
 	}
 	return enc, nil
 }
@@ -133,43 +152,68 @@ func (e *OpusEncoder) Extradata() []byte {
 
 // Encode queues pcm (whole sample frames in the input format) whose first
 // sample was captured at pts µs, and calls emit for every packet that
-// completes. Packet pts is the capture time of the packet's first sample.
+// completes. Packet pts is the capture time of the first captured sample in the
+// packet (see OpusEncoder).
 //
-// pts only matters when it isn't contiguous with the previous chunk, which the
-// caller's clock smoothing keeps rare. If the previous chunk ends in a partial
-// packet and pts has jumped by more than half a packet, that packet is padded
-// with silence and sent, and the new chunk starts a new packet at pts.
-// (Otherwise pts is only a check: packets follow one another exactly 20 ms
-// apart.)
+// Samples are placed by counting. pts only matters when it disagrees with
+// the count by more than half a packet:
+//   - pts is later (a gap): the partial packet is padded with silence and sent,
+//     and a new segment starts at pts.
+//   - pts is earlier (the device clock runs fast, or a burst): the overlapping
+//     start of pcm is dropped, so packets never move backwards or overlap.
+//
+// Either way packet pts is strictly increasing, and a new segment never starts
+// before the previous packet's 20 ms are over.
 func (e *OpusEncoder) Encode(pcm []byte, pts int64, emit func(Packet) error) error {
 	fs := e.cfg.Channels * e.cfg.Format.Size()
 	nb := len(pcm) / fs
 	if nb == 0 {
 		return nil
 	}
-	// Packet times run on an exact 20 ms grid from the last restart. Capture
-	// times that agree with the grid to within half a packet only confirm it,
-	// so packet spacing stays exact; a bigger difference is a discontinuity
-	// (or accumulated clock drift) and starts a new grid at pts.
-	expect := e.next + int64(e.queued)*1_000_000/OpusRate
-	if !e.started || pts-expect > OpusFrameUs/2 || expect-pts > OpusFrameUs/2 {
-		if e.queued > 0 {
-			if ret := C.cap_opus_pad(&e.e); ret < 0 {
-				return avErr("opus pad", ret)
+	if e.started {
+		expect := e.origin + e.fed*1_000_000/OpusRate
+		switch {
+		case expect-pts > OpusFrameUs/2:
+			drop := int((expect - pts) * int64(e.cfg.Rate) / 1_000_000)
+			if drop >= nb {
+				return nil
 			}
-			e.queued = int(C.cap_opus_queued(&e.e))
-			if err := e.drain(emit); err != nil {
+			pcm, nb = pcm[drop*fs:], nb-drop
+		case pts-expect > OpusFrameUs/2:
+			if err := e.endSegment(emit); err != nil {
 				return err
 			}
 		}
-		e.next, e.started = pts, true
+	}
+	if !e.started {
+		e.origin, e.started, e.fed, e.out = pts, true, 0, 0
+		if e.sent && e.origin < e.last+OpusFrameUs {
+			e.origin = e.last + OpusFrameUs
+		}
 	}
 	n := C.cap_opus_write(&e.e, (*C.uint8_t)(unsafe.Pointer(&pcm[0])), C.int(nb))
 	if n < 0 {
 		return avErr("opus convert", n)
 	}
 	e.queued += int(n)
+	e.fed += int64(n)
 	return e.drain(emit)
+}
+
+// endSegment pads the partial packet with silence, sends everything and
+// leaves the encoder ready for a segment at a new time.
+func (e *OpusEncoder) endSegment(emit func(Packet) error) error {
+	if pad := int((opusPacket - e.fed%opusPacket) % opusPacket); pad > 0 {
+		if ret := C.cap_opus_pad(&e.e, C.int(pad)); ret < 0 {
+			return avErr("opus pad", ret)
+		}
+		e.queued += pad
+	}
+	if err := e.drain(emit); err != nil {
+		return err
+	}
+	e.started = false
+	return nil
 }
 
 // drain sends every whole frame that is queued and emits what comes back.
@@ -182,8 +226,6 @@ func (e *OpusEncoder) drain(emit func(Packet) error) error {
 		if ret == 0 {
 			break
 		}
-		e.pts = append(e.pts, e.next)
-		e.next += OpusFrameUs
 		e.queued -= e.frameSz
 		for {
 			r := C.cap_opus_recv(&e.e)
@@ -193,19 +235,24 @@ func (e *OpusEncoder) drain(emit func(Packet) error) error {
 			if r == 0 {
 				break
 			}
-			if len(e.pts) == 0 {
-				return errors.New("opus encoder produced a packet with no input")
-			}
 			p := e.e.pkt
-			// One packet per frame, in order, so the packet's time is the
-			// time of the frame it came from. libav's own pts would be shifted
-			// by the encoder delay, which the decoder skips (OpusHead pre-skip).
+			if d := int64(p.duration); d != 0 && d != opusPacket {
+				return fmt.Errorf("%s: packet of %d samples, want %d", e.Name, d, opusPacket)
+			}
+			pts := e.origin
+			if e.out > 0 {
+				pts += (e.out - int64(e.delay)) * 1_000_000 / OpusRate
+			}
+			e.out += opusPacket
+			if e.sent && pts <= e.last {
+				pts = e.last + 1
+			}
+			e.last, e.sent = pts, true
 			pk := Packet{
 				Data: unsafe.Slice((*byte)(unsafe.Pointer(p.data)), int(p.size)),
-				PTS:  e.pts[0],
+				PTS:  pts,
 				Key:  true,
 			}
-			e.pts = e.pts[1:]
 			if err := emit(pk); err != nil {
 				return err
 			}

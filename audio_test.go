@@ -215,7 +215,8 @@ func TestAudioSession(t *testing.T) {
 		if r.typ != recAudio || r.flags&flagKey == 0 || len(r.payload) == 0 {
 			t.Fatalf("bad record %+v", r)
 		}
-		if n > 0 && r.pts-last != av.OpusFrameUs {
+		// The second packet is early by the encoder delay (< 10 ms).
+		if d := r.pts - last; n > 1 && d != av.OpusFrameUs || n == 1 && (d <= av.OpusFrameUs/2 || d > av.OpusFrameUs) {
 			t.Fatalf("pts step %d", r.pts-last)
 		}
 		if n == 0 && (r.pts < 900_000 || r.pts > 1_300_000) {
@@ -400,5 +401,32 @@ func TestWriterFormatProgressWithFullAudioQueue(t *testing.T) {
 	}
 	if w.audioDropped.Load() != 1 {
 		t.Fatalf("audioDropped %d, want 1", w.audioDropped.Load())
+	}
+}
+
+// A start from idle whose video fails must not leave audio running.
+func TestFailedStartStopsAudio(t *testing.T) {
+	if len(av.OpusEncoders()) == 0 {
+		t.Skip("no Opus encoder")
+	}
+	w, _ := tempWriter(t)
+	s := newServer(context.Background(), &bytes.Buffer{}, w)
+	s.openAudio = func(string) (audio.Source, error) { return newFake(), nil }
+	set := func(kv string) {
+		t.Helper()
+		var m map[string]json.RawMessage
+		json.Unmarshal([]byte(kv), &m)
+		if _, err := s.set(m, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(`{"audio.enabled":true,"pipeline":"no-such-pipeline"}`)
+	if err := s.start(); err == nil {
+		t.Fatal("start should fail")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.audio != nil {
+		t.Fatal("audio left running after a failed start")
 	}
 }

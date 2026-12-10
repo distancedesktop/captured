@@ -5,6 +5,7 @@ package audio
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +23,10 @@ import (
 // those stretches with silence, timed from the clock, so the stream doesn't
 // have holes: that is what the host is playing. Packet times come from the
 // QPC position WASAPI reports for each packet.
+//
+// With audio.device "" the source follows the default only until it changes:
+// then Read returns an error and the session ends (audio_stopped); it is not
+// reopened automatically.
 //
 // COM wants one thread for the lifetime of the objects; the caller locks the
 // OS thread around open, Read and Close.
@@ -103,6 +108,7 @@ const (
 	pollInterval                      = 5 * time.Millisecond
 	silenceAfter                      = 30 * time.Millisecond // no packet this long: the endpoint is silent
 	silenceMaxChunk                   = 100 * time.Millisecond
+	defaultCheckEvery                 = 500 * time.Millisecond
 	errInvalidated            hresult = 0x88890004 // AUDCLNT_E_DEVICE_INVALIDATED
 )
 
@@ -123,6 +129,14 @@ func check(what string, hr uintptr) error {
 // A COM object is a pointer to a pointer to a vtable.
 type com struct{ vtbl *[32]uintptr }
 
+// call invokes a vtable method. Arguments that point at Go memory must be
+// written as uintptr(unsafe.Pointer(&x)) directly in the call expression: with
+// uintptrescapes the compiler then keeps the pointee alive and, because it is
+// moved to the heap, in place for the whole call. Never convert beforehand
+// (in a helper or a variable): a uintptr is just a number, and the stack can
+// move under it.
+//
+//go:uintptrescapes
 func (o *com) call(method int, args ...uintptr) uintptr {
 	r, _, _ := syscall.SyscallN(o.vtbl[method], append([]uintptr{uintptr(unsafe.Pointer(o))}, args...)...)
 	return r
@@ -133,8 +147,6 @@ func (o *com) release() {
 		o.call(2)
 	}
 }
-
-func ptrOf[T any](p *T) uintptr { return uintptr(unsafe.Pointer(p)) }
 
 func coInit() (func(), error) {
 	hr, _, _ := procCoInit.Call(0, coinitMultithreaded)
@@ -147,7 +159,7 @@ func coInit() (func(), error) {
 
 func newEnumerator() (*com, error) {
 	var e *com
-	hr, _, _ := procCoCreate.Call(ptrOf(&clsidMMDeviceEnumerator), 0, clsctxAll, ptrOf(&iidIMMDeviceEnumerator), ptrOf(&e))
+	hr, _, _ := procCoCreate.Call(uintptr(unsafe.Pointer(&clsidMMDeviceEnumerator)), 0, clsctxAll, uintptr(unsafe.Pointer(&iidIMMDeviceEnumerator)), uintptr(unsafe.Pointer(&e)))
 	if err := check("create the device enumerator", hr); err != nil {
 		return nil, err
 	}
@@ -156,7 +168,7 @@ func newEnumerator() (*com, error) {
 
 func deviceID(d *com) (string, error) {
 	var p *uint16
-	if err := check("get device id", d.call(vDevGetID, ptrOf(&p))); err != nil {
+	if err := check("get device id", d.call(vDevGetID, uintptr(unsafe.Pointer(&p)))); err != nil {
 		return "", err
 	}
 	defer procCoTaskFree.Call(uintptr(unsafe.Pointer(p)))
@@ -165,7 +177,7 @@ func deviceID(d *com) (string, error) {
 
 func friendlyName(d *com) string {
 	var store *com
-	if int32(d.call(vDevOpenPropertyStore, stgmRead, ptrOf(&store))) < 0 {
+	if int32(d.call(vDevOpenPropertyStore, stgmRead, uintptr(unsafe.Pointer(&store)))) < 0 {
 		return ""
 	}
 	defer store.release()
@@ -176,10 +188,10 @@ func friendlyName(d *com) string {
 		str *uint16
 		_   uint64
 	}
-	if int32(store.call(vPropGetValue, ptrOf(&pkeyFriendlyName), ptrOf(&pv))) < 0 {
+	if int32(store.call(vPropGetValue, uintptr(unsafe.Pointer(&pkeyFriendlyName)), uintptr(unsafe.Pointer(&pv)))) < 0 {
 		return ""
 	}
-	defer procPropClear.Call(ptrOf(&pv))
+	defer procPropClear.Call(uintptr(unsafe.Pointer(&pv)))
 	if pv.vt != vtLPWSTR || pv.str == nil {
 		return ""
 	}
@@ -187,6 +199,10 @@ func friendlyName(d *com) string {
 }
 
 func devices() ([]Device, error) {
+	// COM is initialized per OS thread: stay on one from CoInitializeEx to
+	// CoUninitialize. The unlock is deferred first, so it runs last.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	done, err := coInit()
 	if err != nil {
 		return nil, err
@@ -199,23 +215,23 @@ func devices() ([]Device, error) {
 	defer enum.release()
 	defID := ""
 	var def *com
-	if int32(enum.call(vEnumGetDefaultAudioEnd, eRender, eConsole, ptrOf(&def))) >= 0 {
+	if int32(enum.call(vEnumGetDefaultAudioEnd, eRender, eConsole, uintptr(unsafe.Pointer(&def)))) >= 0 {
 		defID, _ = deviceID(def)
 		def.release()
 	}
 	var coll *com
-	if err := check("list render endpoints", enum.call(vEnumEnumAudioEndpoints, eRender, deviceStateActive, ptrOf(&coll))); err != nil {
+	if err := check("list render endpoints", enum.call(vEnumEnumAudioEndpoints, eRender, deviceStateActive, uintptr(unsafe.Pointer(&coll)))); err != nil {
 		return nil, err
 	}
 	defer coll.release()
 	var n uint32
-	if err := check("count render endpoints", coll.call(vCollGetCount, ptrOf(&n))); err != nil {
+	if err := check("count render endpoints", coll.call(vCollGetCount, uintptr(unsafe.Pointer(&n)))); err != nil {
 		return nil, err
 	}
 	var out []Device
 	for i := uint32(0); i < n; i++ {
 		var d *com
-		if int32(coll.call(vCollItem, uintptr(i), ptrOf(&d))) < 0 {
+		if int32(coll.call(vCollItem, uintptr(i), uintptr(unsafe.Pointer(&d)))) < 0 {
 			continue
 		}
 		id, err := deviceID(d)
@@ -237,7 +253,7 @@ func devices() ([]Device, error) {
 func pickDevice(enum *com, name string) (*com, string, error) {
 	var d *com
 	if name == "" {
-		if err := check("no default audio output device", enum.call(vEnumGetDefaultAudioEnd, eRender, eConsole, ptrOf(&d))); err != nil {
+		if err := check("no default audio output device", enum.call(vEnumGetDefaultAudioEnd, eRender, eConsole, uintptr(unsafe.Pointer(&d)))); err != nil {
 			return nil, "", err
 		}
 		id, err := deviceID(d)
@@ -248,20 +264,20 @@ func pickDevice(enum *com, name string) (*com, string, error) {
 		return d, id, nil
 	}
 	if id, err := windows.UTF16PtrFromString(name); err == nil {
-		if int32(enum.call(vEnumGetDevice, ptrOf(id), ptrOf(&d))) >= 0 {
+		if int32(enum.call(vEnumGetDevice, uintptr(unsafe.Pointer(id)), uintptr(unsafe.Pointer(&d)))) >= 0 {
 			return d, name, nil
 		}
 	}
 	var coll *com
-	if err := check("list render endpoints", enum.call(vEnumEnumAudioEndpoints, eRender, deviceStateActive, ptrOf(&coll))); err != nil {
+	if err := check("list render endpoints", enum.call(vEnumEnumAudioEndpoints, eRender, deviceStateActive, uintptr(unsafe.Pointer(&coll)))); err != nil {
 		return nil, "", err
 	}
 	defer coll.release()
 	var n uint32
-	coll.call(vCollGetCount, ptrOf(&n))
+	coll.call(vCollGetCount, uintptr(unsafe.Pointer(&n)))
 	for i := uint32(0); i < n; i++ {
 		var cand *com
-		if int32(coll.call(vCollItem, uintptr(i), ptrOf(&cand))) < 0 {
+		if int32(coll.call(vCollItem, uintptr(i), uintptr(unsafe.Pointer(&cand)))) < 0 {
 			continue
 		}
 		if friendlyName(cand) == name {
@@ -284,8 +300,14 @@ type wasapiSource struct {
 	client  *com
 	capture *com
 	id      string
-	format  Format
-	frame   int // bytes per sample frame
+	// followDefault: opened with audio.device "". Capture is bound to the
+	// endpoint that was the default then; if the default moves, Read fails so
+	// the session ends with audio_stopped and the agent restarts it.
+	// Explicitly named devices stay pinned.
+	followDefault bool
+	nextDefault   time.Time
+	format        Format
+	frame         int // bytes per sample frame
 
 	buf       []byte
 	lastEnd   time.Time // when the last delivered data ended, host clock
@@ -345,17 +367,18 @@ func open(device string) (Source, error) {
 
 func (s *wasapiSource) init(device string) error {
 	var err error
+	s.followDefault = device == ""
 	if s.enum, err = newEnumerator(); err != nil {
 		return err
 	}
 	if s.dev, s.id, err = pickDevice(s.enum, device); err != nil {
 		return err
 	}
-	if err := check("activate the audio client", s.dev.call(vDevActivate, ptrOf(&iidIAudioClient), clsctxAll, 0, ptrOf(&s.client))); err != nil {
+	if err := check("activate the audio client", s.dev.call(vDevActivate, uintptr(unsafe.Pointer(&iidIAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&s.client)))); err != nil {
 		return err
 	}
 	var wf unsafe.Pointer
-	if err := check("get the mix format", s.client.call(vClientGetMixFormat, ptrOf(&wf))); err != nil {
+	if err := check("get the mix format", s.client.call(vClientGetMixFormat, uintptr(unsafe.Pointer(&wf)))); err != nil {
 		return err
 	}
 	defer procCoTaskFree.Call(uintptr(wf))
@@ -367,10 +390,10 @@ func (s *wasapiSource) init(device string) error {
 		audclntShareShared, streamflagsLoopback, bufferDuration100ns, 0, uintptr(wf), 0)); err != nil {
 		return err
 	}
-	if err := check("get the capture client", s.client.call(vClientGetService, ptrOf(&iidIAudioCaptureClient), ptrOf(&s.capture))); err != nil {
+	if err := check("get the capture client", s.client.call(vClientGetService, uintptr(unsafe.Pointer(&iidIAudioCaptureClient)), uintptr(unsafe.Pointer(&s.capture)))); err != nil {
 		return err
 	}
-	if r, _, _ := procQPF.Call(ptrOf(&s.qpcFreq)); r == 0 || s.qpcFreq == 0 {
+	if r, _, _ := procQPF.Call(uintptr(unsafe.Pointer(&s.qpcFreq))); r == 0 || s.qpcFreq == 0 {
 		return errors.New("no performance counter")
 	}
 	// Polling every few ms needs a finer timer than the default 15.6 ms.
@@ -392,7 +415,7 @@ func (s *wasapiSource) Interrupt()     { s.stopped.Store(true) }
 // reports packet positions in.
 func (s *wasapiSource) qpcNow100ns() (uint64, error) {
 	var c int64
-	if r, _, _ := procQPC.Call(ptrOf(&c)); r == 0 {
+	if r, _, _ := procQPC.Call(uintptr(unsafe.Pointer(&c))); r == 0 {
 		return 0, errors.New("QueryPerformanceCounter failed")
 	}
 	sec, rem := uint64(c)/uint64(s.qpcFreq), uint64(c)%uint64(s.qpcFreq)
@@ -404,8 +427,14 @@ func (s *wasapiSource) Read() (Chunk, error) {
 		if s.stopped.Load() {
 			return Chunk{}, ErrInterrupted
 		}
+		if s.followDefault && time.Now().After(s.nextDefault) {
+			s.nextDefault = time.Now().Add(defaultCheckEvery)
+			if err := s.checkDefault(); err != nil {
+				return Chunk{}, err
+			}
+		}
 		var pkt uint32
-		if err := check("read audio", s.capture.call(vCaptureGetNextPacketSize, ptrOf(&pkt))); err != nil {
+		if err := check("read audio", s.capture.call(vCaptureGetNextPacketSize, uintptr(unsafe.Pointer(&pkt)))); err != nil {
 			return Chunk{}, err
 		}
 		if pkt > 0 {
@@ -418,11 +447,26 @@ func (s *wasapiSource) Read() (Chunk, error) {
 	}
 }
 
+// checkDefault fails when the default render endpoint is no longer the one
+// being captured. A failure to ask is not a change.
+func (s *wasapiSource) checkDefault() error {
+	var d *com
+	if int32(s.enum.call(vEnumGetDefaultAudioEnd, eRender, eConsole, uintptr(unsafe.Pointer(&d)))) < 0 {
+		return nil
+	}
+	id, err := deviceID(d)
+	d.release()
+	if err == nil && id != s.id {
+		return errors.New("the default audio output changed")
+	}
+	return nil
+}
+
 func (s *wasapiSource) packet() (Chunk, error) {
 	var data unsafe.Pointer
 	var frames, flags uint32
 	var devPos, qpcPos uint64
-	if err := check("read audio", s.capture.call(vCaptureGetBuffer, ptrOf(&data), ptrOf(&frames), ptrOf(&flags), ptrOf(&devPos), ptrOf(&qpcPos))); err != nil {
+	if err := check("read audio", s.capture.call(vCaptureGetBuffer, uintptr(unsafe.Pointer(&data)), uintptr(unsafe.Pointer(&frames)), uintptr(unsafe.Pointer(&flags)), uintptr(unsafe.Pointer(&devPos)), uintptr(unsafe.Pointer(&qpcPos)))); err != nil {
 		return Chunk{}, err
 	}
 	n := int(frames) * s.frame

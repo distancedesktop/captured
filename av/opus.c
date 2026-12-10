@@ -47,6 +47,7 @@ int cap_opus_open(cap_opus *e, const char *name, int in_rate, int in_ch, int in_
 	if ((ret = avcodec_open2(c, e->codec, opts)) < 0)
 		return ret;
 	e->frame_size = c->frame_size;
+	e->delay = c->initial_padding;
 
 	AVChannelLayout in_layout;
 	av_channel_layout_default(&in_layout, in_ch);
@@ -94,11 +95,9 @@ int cap_opus_write(cap_opus *e, const uint8_t *pcm, int nb) {
 
 int cap_opus_queued(cap_opus *e) { return av_audio_fifo_size(e->fifo); }
 
-int cap_opus_pad(cap_opus *e) {
-	int have = av_audio_fifo_size(e->fifo) % e->frame_size;
-	if (have == 0)
+int cap_opus_pad(cap_opus *e, int n) {
+	if (n <= 0)
 		return 0;
-	int n = e->frame_size - have;
 	uint8_t **z = NULL;
 	int ret = av_samples_alloc_array_and_samples(&z, NULL, 2, n, e->enc_fmt, 0);
 	if (ret < 0)

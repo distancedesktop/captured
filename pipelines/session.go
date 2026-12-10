@@ -405,7 +405,14 @@ func (s *session) run(ctx context.Context, g grabber, enc *encoder, paced bool) 
 			return err
 		}
 		t1 := time.Now()
-		if err := enc.Encode(f, t0.Sub(epoch).Microseconds(), sink); err != nil {
+		// A pulled grab blocks until the screen changes, so the frame belongs to
+		// the time it arrived. A paced grab returns at once with the current
+		// image; stamp that from the start of the tick.
+		stamp := t0
+		if !paced {
+			stamp = t1
+		}
+		if err := enc.Encode(f, stamp.Sub(epoch).Microseconds(), sink); err != nil {
 			return err
 		}
 		t2 := time.Now()

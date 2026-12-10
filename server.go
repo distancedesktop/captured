@@ -537,6 +537,7 @@ func (s *server) start() error {
 	}
 	// pts zero is when streaming began. A video restart under running audio
 	// keeps the epoch, so the two streams stay on one timeline.
+	openedAudio := false
 	if s.audio == nil {
 		s.epoch = time.Now()
 		if s.props["audio.enabled"].(bool) {
@@ -548,9 +549,18 @@ func (s *server) start() error {
 				params, _ := json.Marshal(map[string]any{"error": err.Error()})
 				s.send(rpcMsg{Method: "audio_stopped", Params: params})
 			}
+			openedAudio = s.audio != nil
 		}
 	}
-	return s.startVideoLocked()
+	if err := s.startVideoLocked(); err != nil {
+		// A start that fails must not leave desktop audio streaming. Audio
+		// that was already running before this request is not ours to stop.
+		if openedAudio {
+			s.stopAudioLocked()
+		}
+		return err
+	}
+	return nil
 }
 
 // audioCurrent reports whether the running audio session was started with the
