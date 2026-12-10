@@ -105,7 +105,7 @@ func (g *kmsLinearGrabber) fb(id uint32) (*linearFB, error) {
 	defer closeFBHandles(g.fd, fb)
 	switch {
 	case fb.Flags&drmFbModifiers != 0 && fb.Modifier != drmFormatModLinear:
-		return nil, fmt.Errorf("scanout is tiled (modifier 0x%x); use kms_nvidia or pipewire_mutter", fb.Modifier)
+		return nil, fmt.Errorf("scanout is tiled (modifier 0x%x); use kms_nvidia or pipewire_portal", fb.Modifier)
 	case fb.PixelFormat != drmFormatXRGB8888 && fb.PixelFormat != drmFormatARGB8888:
 		return nil, fmt.Errorf("unsupported scanout format 0x%x", fb.PixelFormat)
 	case int(fb.Width) != g.w || int(fb.Height) != g.h:

@@ -9,7 +9,7 @@ Captures a display and encodes it in the same process. The Distance agent spawns
 | Pipeline | File | What it does |
 |---|---|---|
 | `kms_nvidia` | `kms_nvidia_linux.go` | Imports the NVIDIA scanout dma-buf into EGL, blits (and scales) it into a texture, composites the DRM cursor plane (or the XFixes cursor when X is present), copies that into a CUDA frame over CUDA-GL interop and hands it to NVENC. Scanout pixels stay on the GPU. Falls back to `glReadPixels` for software encoders. Needs `CAP_SYS_ADMIN`. |
-| `pipewire_mutter` | `pipewire_mutter_linux.go` | GNOME Mutter ScreenCast → PipeWire → `gst-launch-1.0`. Cursor included. Frames only arrive when the screen changes. Run as the desktop user. |
+| `pipewire_portal` | `pipewire_portal_linux.go`, `portal_screencast_linux.go`, `portal_tokens_linux.go` | `org.freedesktop.portal.ScreenCast` (GNOME, KDE, COSMIC, wlroots) → PipeWire fd from the portal → `gst-launch-1.0 pipewiresrc` → BGRA in system memory. Cursor embedded. Frames only arrive when the screen changes. Run as the desktop user. Replaces `pipewire_mutter`. See *Portal consent* below. Auto priority sits below `kms_nvidia`/`dxgi` (no prompt, zero-copy) and above `kms_linear` and `x11_xshm`. |
 | `kms_linear` | `kms_linear_linux.go` | Maps a linear scanout buffer and copies it (virtio-gpu, simpledrm, some iGPUs). Refuses tiled buffers. |
 | `x11_xshm` | `x11_xshm_linux.go` | X11 root window (display 0), using MIT-SHM with an XGetImage fallback. XFixes supplies the cursor, composited over the frame. Needs `DISPLAY` and X server authorization. Lower priority than KMS. |
 | `screencapturekit` | `screencapturekit_darwin.go`, `capsck_darwin.m` | macOS ScreenCaptureKit. Frames arrive as CVPixelBuffers and go to VideoToolbox encoders without leaving the GPU (wrapped in place at native size, `VTPixelTransferSession` blit when scaling). CPU encoders lock and copy the same buffer. |
@@ -21,6 +21,8 @@ Nothing falls back to a fake image. If a pipeline can't capture, it says why.
 
 ## Building
 
+On Linux, `pipewire_portal` also needs at runtime `gst-launch-1.0` with the PipeWire plugin (`gstreamer1.0-tools gstreamer1.0-pipewire`), `xdg-desktop-portal` and your desktop's portal backend. Nothing extra to build.
+
 Needs a C compiler and the libavcodec, libavutil and libswscale dev packages (found with pkg-config).
 
 ```sh
@@ -31,6 +33,14 @@ go build -o captured .
 sudo setcap cap_sys_admin+ep captured  # for kms_nvidia, same as Sunshine's KMS capture
 ./captured --list                      # every pipeline, whether it works here, and its displays
 ```
+
+## Portal consent
+
+The first `pipewire_portal` start per display slot shows the desktop's screen-share dialog. While it waits, `state` reads `waiting_for_consent`, captured sends a `state` notification `{"state","message"}` and logs a line; `get` and `stop` keep working. The wait is `portal.consent_timeout` seconds (default 60). If the user cancels or it times out, `start` fails with a clear error and `auto` falls back to the next pipeline. `list`, `--list` and probes only read portal properties and never open a dialog.
+
+The portal cannot list monitors without a dialog, so `list` shows one placeholder display, id 1, "portal (chosen by user)". The id is a slot: `display=1` (or 0) is the default and any other id has its own token and dialog, which is how to capture a second monitor.
+
+The portal returns a restore token (portal v4+, `persist_mode=2`). It is stored per slot in `$XDG_STATE_HOME/distance/` (default `~/.local/state/distance/`) as `portal-screencast-display-<id>.token`, mode 0600, written atomically and replaced with the newest token on every start. A token the portal rejects is deleted and the dialog is shown again. Delete the file to forget a choice.
 
 ## Running
 
