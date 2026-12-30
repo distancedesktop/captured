@@ -133,4 +133,6 @@ CAPTURED_TEST_GPU=1 go test ./pipelines -run TestGLOverlayComposite -count=1 -v
 
 The Xvfb restart test needs MIT-SHM and libx264. The PipeWire script creates a private graph with fixed-rate and variable-rate red test patterns. It needs PipeWire tools, WirePlumber, dbus-run-session, jq and GStreamer tools with the base, good and PipeWire plugins. The GL test needs a usable DRM render node. A passing overlay test does not exercise DMA-BUF import or CUDA interop.
 
+The macOS 15 arm64 job runs `CAPTURED_TEST_SCK=1 go test ./pipelines -run '^TestScreenCaptureKitLive$' -count=1 -timeout=120s -v`. This opens a red and blue test window and captures the main display. It needs a logged-in graphical session, Screen Recording permission, Swift, FFmpeg and ffprobe. It checks the decoded dimensions and both colors for native VideoToolbox wrapping, scaled blitting and CPU readback. Video stays in memory.
+
 On real displays, test native and scaled output, move the cursor over all four edges, request a keyframe while idle and stop and restart the session. Check `video.active_path` for the expected transfer and inspect a decoded recording for geometry, cursor placement and colors.

@@ -22,7 +22,7 @@ jobs:
       - run: CAPTURED_TEST_XVFB=1 xvfb-run -a -s '-screen 0 320x240x24 -noreset' go test -race ./...
       - run: scripts/test-pipewire.sh
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -33,6 +33,16 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
       - run: go test ./...
+      - name: Capture and decode a live ScreenCaptureKit window
+        timeout-minutes: 4
+        env:
+          CAPTURED_TEST_SCK: "1"
+        run: |
+          sw_vers
+          uname -m
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          test "$(uname -m)" = arm64
+          go test ./pipelines -run '^TestScreenCaptureKitLive$' -count=1 -timeout=120s -v
   windows:
     runs-on: windows-latest
     defaults:
