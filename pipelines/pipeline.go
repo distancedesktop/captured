@@ -1,8 +1,5 @@
-// Package pipelines holds every capture pipeline captured knows about.
-//
-// One pipeline per file, named <source>_<capturer>_<os>.go (kms_nvidia_linux.go,
-// pipewire_mutter_linux.go, ...). Each file registers itself from init() behind
-// a build tag, so a binary only ever contains the pipelines its OS can run.
+// Package pipelines owns source discovery, frame processing and capture sessions.
+// Platform sources and processors register independently behind build tags.
 package pipelines
 
 import (
@@ -71,6 +68,12 @@ func Auto(ctx context.Context) (Pipeline, []error) {
 		if err := e.p.Probe(ctx); err != nil {
 			skipped = append(skipped, fmt.Errorf("%s: %w", e.p.Name(), err))
 			continue
+		}
+		// The agent lists displays in the first usable source's namespace.
+		// Preserve that namespace, but only pin legacy processors when
+		// an alias was explicitly requested.
+		if a, ok := e.p.(interface{ automatic() Pipeline }); ok {
+			return a.automatic(), skipped
 		}
 		return e.p, skipped
 	}

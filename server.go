@@ -248,6 +248,7 @@ var props = map[string]property{
 	"display":         {def: int64(0), restart: true, parse: num(0, 1<<32-1)},
 	"video.codec":     {def: "h264", restart: true, parse: str(codecs...)},
 	"video.encoder":   {def: "auto", restart: true, parse: str()},
+	"video.processor": {def: "auto", restart: true, parse: str("auto", "cpu", "opengl", "vaapi", "d3d11", "videotoolbox")},
 	"video.hw_device": {def: "", restart: true, parse: str()},
 	"video.fps":       {def: int64(60), restart: true, parse: num(1, 1000)},
 	"video.width":     {def: int64(0), restart: true, parse: num(0, 16384)},
@@ -275,6 +276,12 @@ var props = map[string]property{
 			return nil
 		}
 		return s.pipe.Name()
+	}},
+	"video.active_path": {readonly: true, read: func(s *server) any {
+		if s.sess == nil {
+			return nil
+		}
+		return s.sess.Info().Path
 	}},
 	"video.active_encoder": {readonly: true, read: func(s *server) any { return sessInfo(s).Encoder }},
 	"video.hw":             {readonly: true, read: func(s *server) any { return sessInfo(s).HW }},
@@ -349,6 +356,17 @@ func (s *server) set(kv map[string]json.RawMessage, restart bool) ([]string, err
 		vals[k] = v
 	}
 	s.mu.Lock()
+	// Validate the proposed pair before applying any live changes or restarting.
+	proposed := func(key string) string {
+		if v, ok := vals[key]; ok {
+			return v.(string)
+		}
+		return s.props[key].(string)
+	}
+	if err := av.ValidateEncoder(proposed("video.codec"), proposed("video.encoder")); err != nil {
+		s.mu.Unlock()
+		return nil, &rpcError{-32602, "video.encoder: " + err.Error()}
+	}
 	needRestart := false
 	var changed []string
 	for k, v := range vals {
@@ -415,16 +433,17 @@ func (s *server) start() error {
 		display = ds[0].ID
 	}
 	cfg := pipelines.Config{
-		FPS:      int(s.props["video.fps"].(int64)),
-		Width:    int(s.props["video.width"].(int64)),
-		Height:   int(s.props["video.height"].(int64)),
-		Codec:    s.props["video.codec"].(string),
-		Encoder:  s.props["video.encoder"].(string),
-		HWDevice: s.props["video.hw_device"].(string),
-		Bitrate:  s.props["video.bitrate"].(int64),
-		GOP:      int(s.props["video.gop"].(int64)),
-		Preset:   s.props["video.preset"].(string),
-		Options:  s.props["video.options"].(map[string]string),
+		FPS:       int(s.props["video.fps"].(int64)),
+		Width:     int(s.props["video.width"].(int64)),
+		Height:    int(s.props["video.height"].(int64)),
+		Codec:     s.props["video.codec"].(string),
+		Encoder:   s.props["video.encoder"].(string),
+		Processor: s.props["video.processor"].(string),
+		HWDevice:  s.props["video.hw_device"].(string),
+		Bitrate:   s.props["video.bitrate"].(int64),
+		GOP:       int(s.props["video.gop"].(int64)),
+		Preset:    s.props["video.preset"].(string),
+		Options:   s.props["video.options"].(map[string]string),
 	}
 	// The format record has to go out before the first packet, but the
 	// encoder (and so the format) is only known once Start returns, so packets

@@ -12,6 +12,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -103,25 +104,35 @@ func (f Frame) Bytes() []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(f.f.data[0])), int(f.f.linesize[0])*int(f.f.height))
 }
 
+// Clone shares the underlying storage, including hardware surfaces. Each
+// reference is consumed separately by Encode or Free.
+func (f Frame) Clone() (Frame, error) {
+	clone := C.av_frame_clone(f.f)
+	if clone == nil {
+		return Frame{}, errors.New("cannot retain encoder frame")
+	}
+	return Frame{clone}, nil
+}
+
 // Free drops a frame that won't be encoded.
 func (f Frame) Free() { C.av_frame_free(&f.f) }
 
 // Config describes the encoder to open.
 type Config struct {
-	Encoder    string
+	Encoder string
 	// Primaries and TRC are AVColorPrimaries/AVColorTransferCharacteristic
 	// values tagging the encoded stream; 0 means BT.709.
 	Primaries, TRC int
-	SrcW, SrcH int // what the capture produces
-	W, H       int // what gets encoded
-	FPS        int
-	Bitrate    int64
-	GOP        int // <= 0: only on request
-	Preset     string
-	Options    map[string]string
-	HW         *HWDevice // zero copy: caller fills frames on this device
-	HWFormat   PixFmt    // sw format of those hw frames
-	UploadDev  *HWDevice // cpu input into a hw-only encoder (vaapi)
+	SrcW, SrcH     int // what the capture produces
+	W, H           int // what gets encoded
+	FPS            int
+	Bitrate        int64
+	GOP            int // <= 0: only on request
+	Preset         string
+	Options        map[string]string
+	HW             *HWDevice // zero copy: caller fills frames on this device
+	HWFormat       PixFmt    // sw format of those hw frames
+	UploadDev      *HWDevice // cpu input into a hw-only encoder (vaapi)
 }
 
 type Packet struct {
@@ -138,6 +149,9 @@ type Encoder struct {
 
 // Open opens cfg.Encoder with low latency defaults for its family.
 func Open(cfg Config) (*Encoder, error) {
+	if strings.IndexByte(cfg.Encoder, 0) >= 0 {
+		return nil, fmt.Errorf("invalid encoder name %q", cfg.Encoder)
+	}
 	opts := lowLatency(cfg)
 	var dict *C.AVDictionary
 	for k, v := range opts {
@@ -291,18 +305,49 @@ func (e *Encoder) SetBitrate(bps int64) {
 
 func (e *Encoder) Close() { C.cap_enc_close(&e.e) }
 
-// Available reports whether libav was built with this encoder.
-func Available(name string) bool {
+// ValidateEncoder checks codec compatibility without opening a device.
+func ValidateEncoder(codec, name string) error {
+	var id C.enum_AVCodecID
+	switch codec {
+	case "h264":
+		id = C.AV_CODEC_ID_H264
+	case "hevc":
+		id = C.AV_CODEC_ID_HEVC
+	case "av1":
+		id = C.AV_CODEC_ID_AV1
+	default:
+		return fmt.Errorf("unsupported codec %q", codec)
+	}
+	if name == "" || name == "auto" {
+		return nil
+	}
+	enc := findEncoder(name)
+	if enc == nil {
+		return fmt.Errorf("unknown encoder %q", name)
+	}
+	if enc.id != id {
+		return fmt.Errorf("encoder %q encodes %s, requested %s", name, C.GoString(C.avcodec_get_name(enc.id)), codec)
+	}
+	return nil
+}
+
+func findEncoder(name string) *C.AVCodec {
+	if strings.IndexByte(name, 0) >= 0 {
+		return nil
+	}
 	c := C.CString(name)
 	defer C.free(unsafe.Pointer(c))
-	return C.avcodec_find_encoder_by_name(c) != nil
+	return C.avcodec_find_encoder_by_name(c)
+}
+
+// Available reports whether libav was built with this encoder.
+func Available(name string) bool {
+	return findEncoder(name) != nil
 }
 
 // SupportsHW reports whether the encoder takes frames of this device type.
 func SupportsHW(name string, t HWType) bool {
-	c := C.CString(name)
-	defer C.free(unsafe.Pointer(c))
-	codec := C.avcodec_find_encoder_by_name(c)
+	codec := findEncoder(name)
 	return codec != nil && C.cap_supports(codec, hwPixFmt(t)) != 0
 }
 

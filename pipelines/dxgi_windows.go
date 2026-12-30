@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"distancedesktop/captured/av"
+	"distancedesktop/captured/frame"
 	"golang.org/x/sys/windows"
 )
 
@@ -42,7 +43,10 @@ import (
 
 type dxgi struct{}
 
-func init() { Register(dxgi{}, 30) }
+func init() {
+	Register(dxgi{}, 30)
+	registerPaths(frame.D3D11, dxgiPaths)
+}
 
 func (dxgi) Name() string { return "dxgi" }
 
@@ -562,8 +566,8 @@ type dxgiGrabber struct {
 	orig    uintptr // the thread's desktop before useInputDesktop; not ours to close
 
 	// zero copy: duplication runs on the encoder's D3D11 device; fdev/fctx are
-	// its device and immediate context (owned by the av.HWDevice, not us).
-	// hwLast is the default-usage texture take() copies into and deliverHW
+	// its borrowed device and the immediate context we hold a reference to.
+	// hwLast is the default-usage texture take() copies into and the processor
 	// copies out of. zerocopy opts the pipeline into this path at all.
 	zerocopy    bool
 	hwMode      bool
@@ -579,7 +583,7 @@ type dxgiGrabber struct {
 
 	interval time.Duration
 	sent     time.Time
-	have     bool // stage holds a frame
+	have     bool // stage or hwLast holds a frame
 	fresh    bool // copy the next frame even if only the cursor moved
 	timer    bool // timeBeginPeriod(1) is held
 	stop     atomic.Bool
@@ -756,11 +760,25 @@ func (g *dxgiGrabber) next() error {
 	return errInterrupted
 }
 
-func (g *dxgiGrabber) grab(dst []byte) error {
+var _ nativeSource = (*dxgiGrabber)(nil)
+
+func (g *dxgiGrabber) describe() frame.Description {
+	return frame.Description{Source: "dxgi", Device: strconv.Itoa(g.adapter), Memory: frame.D3D11, Format: "BGRA", Width: g.w, Height: g.h}
+}
+
+func (g *dxgiGrabber) acquire() (*frame.Frame, error) {
 	if err := g.next(); err != nil {
-		return err
+		return nil, err
 	}
-	return g.deliver(dst)
+	// The source has already released the duplication frame's resource by the time
+	// next returns. Borrow our cached texture until the next acquisition so
+	// idle frames and cursor-only updates can reuse it without another copy.
+	tex := g.stage
+	if g.hwMode {
+		tex = g.hwLast
+	}
+	g.sent = time.Now()
+	return &frame.Frame{Description: g.describe(), Timestamp: g.sent, Native: tex}, nil
 }
 
 // updatePointer consumes the cursor metadata DXGI attaches to an acquired
@@ -936,14 +954,38 @@ func (g *dxgiGrabber) overlayCursorGPU(dstTex *com, dstSubresource uintptr) erro
 	return nil
 }
 
-// hw: zero copy goes to D3D11 encoders on the output's adapter. With
-// dxgi.zerocopy=0 the grabber reports no hw device, so encoders always take
-// the staging path.
-func (g *dxgiGrabber) hw() (av.HWType, string, av.PixFmt) {
-	if !g.zerocopy {
-		return av.CPU, "", 0
+func dxgiPaths(src grabber, desc frame.Description) []pathSpec {
+	g, ok := src.(*dxgiGrabber)
+	if !ok {
+		return nil
 	}
-	return av.D3D11, strconv.Itoa(g.adapter), av.BGRA
+	cpu := pathSpec{processor: "cpu", transfer: "readback", hw: av.CPU, format: av.BGRA, cost: 50, readback: true,
+		open: func(src grabber, _ *av.HWDevice, _, _ int) (frameProcessor, error) {
+			return &dxgiProcessor{source: src.(*dxgiGrabber)}, nil
+		}}
+	if !g.zerocopy || g.rot != rotIdentity {
+		return []pathSpec{cpu}
+	}
+	gpu := pathSpec{processor: "d3d11", transfer: "copy", hw: av.D3D11, format: av.BGRA, device: desc.Device, cost: 20, copies: 2,
+		open: func(src grabber, dev *av.HWDevice, w, h int) (frameProcessor, error) {
+			g := src.(*dxgiGrabber)
+			if err := g.bindHW(dev, w, h); err != nil {
+				return nil, err
+			}
+			return &dxgiProcessor{source: g, gpu: true}, nil
+		}}
+	return []pathSpec{gpu, cpu}
+}
+
+type dxgiProcessor struct {
+	source *dxgiGrabber
+	gpu    bool
+}
+
+func (p *dxgiProcessor) close() {
+	if p.gpu {
+		p.source.unbindHW()
+	}
 }
 
 // bindHW moves the duplication onto the encoder's device. Only unscaled,
@@ -1002,17 +1044,20 @@ func (g *dxgiGrabber) unbindHW() {
 	g.have = false
 }
 
-// deliverHW copies the current frame into the encoder's D3D11 frame: a texture
-// pointer in data[0] and a slice index in data[1].
-func (g *dxgiGrabber) grabHW(f av.Frame) error {
-	if err := g.next(); err != nil {
-		return err
+func (p *dxgiProcessor) process(src *frame.Frame, dst av.Frame) error {
+	g := p.source
+	tex, ok := src.Native.(*com)
+	if !ok || tex == nil || p.gpu != g.hwMode {
+		return errors.New("invalid DXGI frame for processor")
 	}
-	g.sent = time.Now()
-	dst := (*com)(f.Data(0))
-	subresource := uintptr(f.Data(1))
-	g.fctx.call(vContextCopySubregion, uintptr(unsafe.Pointer(dst)), subresource, 0, 0, 0, uintptr(unsafe.Pointer(g.hwLast)), 0, 0)
-	return g.overlayCursorGPU(dst, subresource)
+	if !p.gpu {
+		return g.deliver(tex, dst.Bytes())
+	}
+	// D3D11 encoder frames carry a texture and a slice index.
+	target := (*com)(dst.Data(0))
+	subresource := uintptr(dst.Data(1))
+	g.fctx.call(vContextCopySubregion, uintptr(unsafe.Pointer(target)), subresource, 0, 0, 0, uintptr(unsafe.Pointer(tex)), 0, 0)
+	return g.overlayCursorGPU(target, subresource)
 }
 
 // take copies the acquired desktop texture into the hold texture (staging for
@@ -1060,13 +1105,12 @@ func (g *dxgiGrabber) take(res *com, info *dxgiFrameInfo) error {
 	return nil
 }
 
-func (g *dxgiGrabber) deliver(dst []byte) error {
-	g.sent = time.Now()
+func (g *dxgiGrabber) deliver(tex *com, dst []byte) error {
 	var m d3d11Mapped
-	if err := hrErr(g.ctx.call(vContextMap, uintptr(unsafe.Pointer(g.stage)), 0, d3d11MapRead, 0, ptr(&m))); err != nil {
+	if err := hrErr(g.ctx.call(vContextMap, uintptr(unsafe.Pointer(tex)), 0, d3d11MapRead, 0, ptr(&m))); err != nil {
 		return fmt.Errorf("Map (staging): %w", err)
 	}
-	defer g.ctx.call(vContextUnmap, uintptr(unsafe.Pointer(g.stage)), 0)
+	defer g.ctx.call(vContextUnmap, uintptr(unsafe.Pointer(tex)), 0)
 	pitch := int(m.RowPitch)
 	src := unsafe.Slice((*byte)(m.Data), pitch*(g.th-1)+g.tw*4)
 	packBGRA(dst, src, pitch, g.tw, g.th, g.rot)

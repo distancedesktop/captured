@@ -22,6 +22,7 @@ int cap_sck_pb_copy(void *pb, void *dst, int w, int h);
 // AVColorPrimaries/AVColorTransferCharacteristic numbers. Defaults BT.709.
 void cap_cg_display_colors(uint32_t displayID, int *primaries, int *trc);
 
+void cap_sck_pb_retain(void *pb);
 void cap_sck_pb_release(void *pb);
 void cap_sck_pb_size(void *pb, int *w, int *h);
 

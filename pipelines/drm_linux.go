@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"golang.org/x/sys/unix"
 )
 
 // libdrm, loaded at runtime with purego so the build needs no cgo or headers.
@@ -35,7 +37,8 @@ var (
 	drmCloseBufferHandle         func(fd int, handle uint32) int32
 	drmGetVersion                func(fd int) unsafe.Pointer
 	drmFreeVersion               func(p unsafe.Pointer)
-	drmGetRenderDeviceNameFromFd func(fd int) string
+	drmGetRenderDeviceNameFromFd func(fd int) *byte
+	drmFree                      func(*byte)
 	drmSetClientCap              func(fd int, capability, value uint64) int32
 	drmModeGetPlaneResources     func(fd int) unsafe.Pointer
 	drmModeFreePlaneResources    func(p unsafe.Pointer)
@@ -68,6 +71,7 @@ func loadDRM() error {
 		purego.RegisterLibFunc(&drmCloseBufferHandle, h, "drmCloseBufferHandle")
 		purego.RegisterLibFunc(&drmGetVersion, h, "drmGetVersion")
 		purego.RegisterLibFunc(&drmFreeVersion, h, "drmFreeVersion")
+		purego.RegisterLibFunc(&drmFree, h, "drmFree")
 		purego.RegisterLibFunc(&drmGetRenderDeviceNameFromFd, h, "drmGetRenderDeviceNameFromFd")
 		purego.RegisterLibFunc(&drmSetClientCap, h, "drmSetClientCap")
 		purego.RegisterLibFunc(&drmModeGetPlaneResources, h, "drmModeGetPlaneResources")
@@ -80,6 +84,15 @@ func loadDRM() error {
 		purego.RegisterLibFunc(&drmModeFreeProperty, h, "drmModeFreeProperty")
 	})
 	return drmErr
+}
+
+func renderDevice(fd int) string {
+	ptr := drmGetRenderDeviceNameFromFd(fd)
+	if ptr == nil {
+		return ""
+	}
+	defer drmFree(ptr)
+	return unix.BytePtrToString(ptr)
 }
 
 // Mirrors of the libdrm structs (LP64). Only leading fields we read are kept
@@ -198,6 +211,7 @@ const (
 	drmFbModifiers     = 2 // DRM_MODE_FB_MODIFIERS
 
 	drmClientCapUniversalPlanes = 2
+	drmClientCapAtomic          = 3
 	drmModeObjectPlane          = 0xeeeeeeee
 	drmPlaneTypeCursor          = 2
 )
@@ -430,7 +444,9 @@ func getDRMPlane(fd int, id uint32) (drmModePlane, bool) {
 // cursorPlane returns the cursor plane currently enabled on crtc. Planes are
 // only visible to processes that opt into universal planes.
 func cursorPlane(fd int, crtc uint32) (drmModePlane, bool) {
-	drmSetClientCap(fd, drmClientCapUniversalPlanes, 1)
+	if drmSetClientCap(fd, drmClientCapAtomic, 1) != 0 {
+		drmSetClientCap(fd, drmClientCapUniversalPlanes, 1)
+	}
 	prp := drmModeGetPlaneResources(fd)
 	if prp == nil {
 		return drmModePlane{}, false
@@ -464,29 +480,6 @@ func scanoutFB[T any](fd int, crtc uint32, get func(uint32) (T, error)) (t T, er
 	return t, err
 }
 
-// fbIdentity returns the inode of plane 0's dma-buf. Framebuffer IDs get
-// reused once freed, so a cached import is only valid while this matches.
-func fbIdentity(fd int, fbID uint32) (uint64, error) {
-	fb, err := getFB2(fd, fbID)
-	if err != nil {
-		return 0, err
-	}
-	defer closeFBHandles(fd, fb)
-	if fb.Handles[0] == 0 {
-		return 0, fmt.Errorf("%s", errNeedsCapSysAdmin)
-	}
-	buf, err := primeFD(fd, fb.Handles[0])
-	if err != nil {
-		return 0, err
-	}
-	defer syscall.Close(buf)
-	var st syscall.Stat_t
-	if err := syscall.Fstat(buf, &st); err != nil {
-		return 0, err
-	}
-	return st.Ino, nil
-}
-
 // probeFBHandles checks that the kernel hands this process GEM handles for
 // the output's framebuffer; without CAP_SYS_ADMIN they come back as zero.
 func probeFBHandles(o kmsOutput) error {
@@ -512,3 +505,67 @@ func probeFBHandles(o kmsOutput) error {
 }
 
 const errNeedsCapSysAdmin = "the kernel hides framebuffer handles from this process: give the binary CAP_SYS_ADMIN (sudo setcap cap_sys_admin+ep captured), the same thing Sunshine's KMS capture needs"
+
+// The property order is stable on most drivers. Keep only indices and a copy
+// of the IDs, never libdrm pointers or coordinates from an earlier frame.
+type cursorLayout struct {
+	planeID        uint32
+	ids            []uint32
+	x, y, fb, crtc int
+}
+
+func readCursorLayout(fd int, planeID uint32, ids []uint32) (cursorLayout, bool) {
+	l := cursorLayout{planeID: planeID, ids: slices.Clone(ids), x: -1, y: -1, fb: -1, crtc: -1}
+	for i, id := range ids {
+		p := drmModeGetProperty(fd, id)
+		if p == nil {
+			return cursorLayout{}, false
+		}
+		name := drmPropertyName((*drmModeProperty)(p).Name)
+		drmModeFreeProperty(p)
+		switch name {
+		case "CRTC_X":
+			l.x = i
+		case "CRTC_Y":
+			l.y = i
+		case "FB_ID":
+			l.fb = i
+		case "CRTC_ID":
+			l.crtc = i
+		}
+	}
+	return l, true
+}
+
+func (l cursorLayout) position(plane drmModePlane, values []uint64) (int, int, bool) {
+	if l.x < 0 || l.y < 0 ||
+		(l.fb >= 0 && values[l.fb] != uint64(plane.FbID)) ||
+		(l.crtc >= 0 && values[l.crtc] != uint64(plane.CrtcID)) {
+		return 0, 0, false
+	}
+	// Signed 32-bit CRTC coordinates can be negative at screen edges.
+	return int(int32(values[l.x])), int(int32(values[l.y])), true
+}
+
+// drmModeGetPlane leaves CrtcX/Y unset. Read both atomic properties from
+// one snapshot and reject a plane that changed bindings since discovery.
+func (l *cursorLayout) cursorPosition(fd int, plane drmModePlane) (x, y int, ok bool) {
+	op := drmModeObjectGetProperties(fd, plane.PlaneID, drmModeObjectPlane)
+	if op == nil {
+		return 0, 0, false
+	}
+	defer drmModeFreeObjectProperties(op)
+	props := (*drmModeObjectProperties)(op)
+	if props.CountProps == 0 || props.Props == nil || props.PropValues == nil {
+		return 0, 0, false
+	}
+	ids := unsafe.Slice((*uint32)(props.Props), props.CountProps)
+	values := unsafe.Slice((*uint64)(props.PropValues), props.CountProps)
+	if l.planeID != plane.PlaneID || !slices.Equal(l.ids, ids) {
+		*l, ok = readCursorLayout(fd, plane.PlaneID, ids)
+		if !ok {
+			return 0, 0, false
+		}
+	}
+	return l.position(plane, values)
+}
