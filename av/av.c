@@ -96,9 +96,13 @@ int cap_enc_open(cap_enc *e, const char *name, int src_w, int src_h, int w, int 
 		if (!(e->hw_frames = make_frames(hw_dev, hw_fmt, sw_fmt, w, h)))
 			return AVERROR(EINVAL);
 		c->pix_fmt = hw_fmt;
-		c->hw_frames_ctx = av_buffer_ref(e->hw_frames);
+		if (!(c->hw_frames_ctx = av_buffer_ref(e->hw_frames)))
+			return AVERROR(ENOMEM);
 		e->src_fmt = hw_fmt;
 	} else {
+		int size = av_image_get_buffer_size(AV_PIX_FMT_BGR0, src_w, src_h, 1);
+		if (size < 0)
+			return size;
 		e->src_fmt = AV_PIX_FMT_BGR0;
 		int direct = w == src_w && h == src_h && (cap_supports(e->codec, AV_PIX_FMT_BGR0) || cap_supports(e->codec, AV_PIX_FMT_BGRA));
 		enum AVPixelFormat in = cap_supports(e->codec, AV_PIX_FMT_BGR0) ? AV_PIX_FMT_BGR0 : AV_PIX_FMT_BGRA;
@@ -115,7 +119,8 @@ int cap_enc_open(cap_enc *e, const char *name, int src_w, int src_h, int w, int 
 				in = AV_PIX_FMT_NV12;
 				if (!(e->hw_frames = make_frames(hw_dev, hf, in, w, h)))
 					return AVERROR(EINVAL);
-				c->hw_frames_ctx = av_buffer_ref(e->hw_frames);
+				if (!(c->hw_frames_ctx = av_buffer_ref(e->hw_frames)))
+					return AVERROR(ENOMEM);
 				c->pix_fmt = hf;
 				if (!(e->up = av_frame_alloc()))
 					return AVERROR(ENOMEM);
@@ -137,7 +142,7 @@ int cap_enc_open(cap_enc *e, const char *name, int src_w, int src_h, int w, int 
 		} else {
 			c->pix_fmt = in;
 		}
-		if (!(e->cpu_pool = av_buffer_pool_init(src_w * src_h * 4, NULL)))
+		if (!(e->cpu_pool = av_buffer_pool_init(size, NULL)))
 			return AVERROR(ENOMEM);
 	}
 	if ((ret = avcodec_open2(c, e->codec, opts)) < 0)

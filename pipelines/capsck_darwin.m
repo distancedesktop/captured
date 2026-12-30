@@ -231,6 +231,7 @@ int cap_sck_pb_copy(void *pb_, void *dst, int w, int h) {
     return 0;
 }
 
+void cap_sck_pb_retain(void *pb) { CVBufferRetain((CVPixelBufferRef)pb); }
 void cap_sck_pb_release(void *pb) { CVBufferRelease((CVPixelBufferRef)pb); }
 
 void cap_sck_pb_size(void *pb, int *w, int *h) {

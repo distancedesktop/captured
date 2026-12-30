@@ -5,7 +5,6 @@ package pipelines
 /*
 #cgo darwin LDFLAGS: -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework Foundation
 #include "capsck_darwin.h"
-#include <stdlib.h>
 */
 import "C"
 
@@ -20,6 +19,7 @@ import (
 	"unsafe"
 
 	"distancedesktop/captured/av"
+	"distancedesktop/captured/frame"
 
 	sckit "github.com/LocalKinAI/sckit-go"
 	"github.com/ebitengine/purego"
@@ -38,7 +38,17 @@ import (
 
 type screenCaptureKit struct{}
 
-func init() { Register(screenCaptureKit{}, 10) }
+func init() {
+	Register(screenCaptureKit{}, 10)
+	registerPaths(frame.CVPixelBuffer, func(_ grabber, _ frame.Description) []pathSpec {
+		return []pathSpec{
+			{processor: "videotoolbox", transfer: "wrap", hw: av.VideoToolbox, format: av.BGRA, cost: 0,
+				open: func(_ grabber, _ *av.HWDevice, _, _ int) (frameProcessor, error) { return sckVideoToolbox{}, nil }},
+			{processor: "cpu", transfer: "readback", hw: av.CPU, format: av.BGRA, cost: 50, readback: true,
+				open: func(_ grabber, _ *av.HWDevice, _, _ int) (frameProcessor, error) { return sckReadback{}, nil }},
+		}
+	})
+}
 
 func (screenCaptureKit) Name() string { return "screencapturekit" }
 
@@ -128,10 +138,14 @@ type sckGrabber struct {
 	stopped        atomic.Bool
 }
 
-// colorInfo tags the encoded stream with the display's real primaries and
-// transfer instead of the BT.709 defaults, so wide-gamut (Display P3)
-// content decodes with correct colors.
-func (g *sckGrabber) colorInfo() (int, int) { return g.primaries, g.trc }
+var _ nativeSource = (*sckGrabber)(nil)
+
+func (g *sckGrabber) describe() frame.Description {
+	return frame.Description{
+		Source: "screencapturekit", Memory: frame.CVPixelBuffer, Format: "BGRA",
+		Width: g.w, Height: g.h, Primaries: g.primaries, TRC: g.trc, EmbeddedCursor: true,
+	}
+}
 
 const sckWaitSlice = 100 * time.Millisecond
 
@@ -139,8 +153,7 @@ var errSCKStopped = errors.New("screencapturekit: stream stopped")
 
 func (g *sckGrabber) size() (int, int) { return g.w, g.h }
 
-// next returns the newest frame's pixel buffer, owned by the caller.
-func (g *sckGrabber) next() (unsafe.Pointer, error) {
+func (g *sckGrabber) acquire() (*frame.Frame, error) {
 	errbuf := make([]byte, 256)
 	for {
 		if g.stopped.Load() {
@@ -164,37 +177,35 @@ func (g *sckGrabber) next() (unsafe.Pointer, error) {
 			C.cap_sck_pb_release(pb)
 			return nil, fmt.Errorf("frame is %dx%d, stream is %dx%d", int(w), int(h), g.w, g.h)
 		}
-		return pb, nil
+		return &frame.Frame{
+			Description: g.describe(), Timestamp: time.Now(), Native: pb,
+			Release: func() { C.cap_sck_pb_release(pb) },
+		}, nil
 	}
 }
 
-func (g *sckGrabber) grab(dst []byte) error {
-	pb, err := g.next()
-	if err != nil {
-		return err
+type sckVideoToolbox struct{}
+
+func (sckVideoToolbox) close() {}
+
+func (sckVideoToolbox) process(src *frame.Frame, dst av.Frame) error {
+	pb := src.Native.(unsafe.Pointer)
+	// FillVideoToolbox consumes its own reference even if wrapping or blitting fails.
+	C.cap_sck_pb_retain(pb)
+	return dst.FillVideoToolbox(pb, src.Width, src.Height)
+}
+
+type sckReadback struct{}
+
+func (sckReadback) close() {}
+
+func (sckReadback) process(src *frame.Frame, dst av.Frame) error {
+	pixels := dst.Bytes()
+	if src.Width <= 0 || src.Height <= 0 || src.Width > len(pixels)/4/src.Height || dst.Linesize(0) != src.Width*4 {
+		return errors.New("screencapturekit: expected tightly packed BGRA encoder input")
 	}
-	defer C.cap_sck_pb_release(pb)
-	if C.cap_sck_pb_copy(pb, unsafe.Pointer(&dst[0]), C.int(g.w), C.int(g.h)) != 0 {
+	if C.cap_sck_pb_copy(src.Native.(unsafe.Pointer), unsafe.Pointer(&pixels[0]), C.int(src.Width), C.int(src.Height)) != 0 {
 		return errors.New("unexpected pixel buffer layout")
-	}
-	return nil
-}
-
-func (g *sckGrabber) hw() (av.HWType, string, av.PixFmt) { return av.VideoToolbox, "", av.BGRA }
-
-func (g *sckGrabber) bindHW(dev *av.HWDevice, w, h int) error { return nil }
-
-func (g *sckGrabber) unbindHW() {}
-
-func (g *sckGrabber) grabHW(f av.Frame) error {
-	pb, err := g.next()
-	if err != nil {
-		return err
-	}
-	var w, h C.int
-	C.cap_sck_pb_size(pb, &w, &h)
-	if err := f.FillVideoToolbox(pb, int(w), int(h)); err != nil {
-		return err
 	}
 	return nil
 }

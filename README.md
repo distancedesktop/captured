@@ -2,33 +2,52 @@
 
 Captures a display and encodes it in the same process. The Distance agent spawns it as a child, drives it over JSON-RPC on stdin/stdout and reads encoded video from fd 3. Frames stay on the GPU from capture to encoder wherever the platform allows.
 
-## Layout
+## How capture works
 
-`main.go`, `server.go` (JSON-RPC and properties) and `writer.go` (media records) are the process. Encoding is in `av/`, a small cgo wrapper around libavcodec. Capture lives in `pipelines/`, one file per pipeline, named `<source>_<capturer>_<os>.go`:
+The agent chooses a source with the existing `pipeline` property. Each source describes its native memory, adapter, dimensions, pixel format and color metadata. The session matches that description to a processor and encoder. Use `video.processor` and `video.encoder` to constrain them independently.
 
-| Pipeline | File | What it does |
+| Source | Image delivered to the session |
+|---|---|
+| `kms` | Current scanout DMA-BUF on any active DRM output, plus a separate cursor when available. Requires access to framebuffer handles. |
+| `pipewire_mutter` | GNOME ScreenCast with an embedded cursor. The native PipeWire client negotiates a linear BGRx/BGRA DMA-BUF or shared memory. If opening the native stream fails, it tries GStreamer. Run as the desktop user. |
+| `x11_xshm` | X11 root window via MIT-SHM or XGetImage, with XFixes cursor compositing. Requires an authorized `DISPLAY`. |
+| `dxgi` | Windows Desktop Duplication texture on the output adapter, including cursor updates. |
+| `screencapturekit` | Retained macOS CVPixelBuffer with display color metadata. |
+
+The explicit Linux aliases `kms_nvidia` and `kms_linear` preserve their old display numbering and select OpenGL on NVIDIA and CPU mapping on non-NVIDIA outputs, respectively. Use `kms` to select from all drivers. Display IDs are local to the listed source. In automatic mode, the original probe order and display numbering are preserved, and the session can choose any compatible processor even when the selected display list uses a legacy name.
+
+### Frame processing
+
+| Input | Processor | Encoder input |
 |---|---|---|
-| `kms_nvidia` | `kms_nvidia_linux.go` | Imports the NVIDIA scanout dma-buf into EGL, blits (and scales) it into a texture, composites the DRM cursor plane (or the XFixes cursor when X is present), copies that into a CUDA frame over CUDA-GL interop and hands it to NVENC. Scanout pixels stay on the GPU. Falls back to `glReadPixels` for software encoders. Needs `CAP_SYS_ADMIN`. |
-| `pipewire_mutter` | `pipewire_mutter_linux.go` | GNOME Mutter ScreenCast → PipeWire → `gst-launch-1.0`. Cursor included. Frames only arrive when the screen changes. Run as the desktop user. |
-| `kms_linear` | `kms_linear_linux.go` | Maps a linear scanout buffer and copies it (virtio-gpu, simpledrm, some iGPUs). Refuses tiled buffers. |
-| `x11_xshm` | `x11_xshm_linux.go` | X11 root window (display 0), using MIT-SHM with an XGetImage fallback. XFixes supplies the cursor, composited over the frame. Needs `DISPLAY` and X server authorization. Lower priority than KMS. |
-| `screencapturekit` | `screencapturekit_darwin.go`, `capsck_darwin.m` | macOS ScreenCaptureKit. Frames arrive as CVPixelBuffers and go to VideoToolbox encoders without leaving the GPU (wrapped in place at native size, `VTPixelTransferSession` blit when scaling). CPU encoders lock and copy the same buffer. |
-| `dxgi` | `dxgi_windows.go` | Windows DXGI Desktop Duplication. When the encoder takes D3D11 frames at the capture size (nvenc, amf, mf, qsv), the duplication moves onto the encoder's device and frames are copied GPU to GPU straight into it; scaled or rotated outputs fall back to a staging texture copy, and `video.options` `dxgi.zerocopy=0` forces that path. Cursor included. Repeats the last frame when the screen is idle and recreates the duplication on access loss (UAC, mode change, fullscreen). |
+| DMA-BUF | `vaapi` | DRM PRIME 2 import and VA video processing into an NV12 surface on the encoder device. Scaling, color conversion and cursor blending depend on driver support. |
+| DMA-BUF | `opengl` | EGL import, GPU scaling and cursor blending. Copy to a CUDA frame or read BGRA back for a system-memory encoder input. Requires accelerated OpenGL ES. |
+| Linear DMA-BUF | `cpu` | Synchronized mapping of XRGB8888 or ARGB8888. Rejects explicit non-linear modifiers. |
+| D3D11 texture | `d3d11` or `cpu` | Shared-device GPU copy at native size. Scaling, rotation or `video.options` with `dxgi.zerocopy=0` uses staging and CPU processing. |
+| CVPixelBuffer | `videotoolbox` or `cpu` | Wrap at native size, blit to scale, or copy to CPU memory. |
+| CPU pixels | `cpu` | Tight BGRA. Libav performs any required scaling, conversion or upload. A CPU input can still feed a hardware encoder. |
 
-Shared bits: `pipeline.go` (interface and registry), `session.go` (the capture and encode loop, encoder choice, stats), `drm_linux.go`, `egl_linux.go`, `cuda_linux.go`. Capture libraries are loaded at runtime with purego (golang.org/x/sys/windows on Windows). libav is linked with cgo.
+The planner ranks whole paths at startup and on restart. A compatible native or GPU path wins over a readback. Encoder preference breaks ties. For DMA-BUF, startup tries the first real image against each candidate so the driver can reject unsupported layouts. It sends the successfully prepared image as the first frame. A later source format change or fatal transfer error ends the session and sends `stopped`. Native PipeWire repeats the last prepared encoder input after one idle second, releasing the producer buffer as soon as processing completes.
 
-Nothing falls back to a fake image. If a pipeline can't capture, it says why.
+KMS reads the current framebuffer and optional cursor plane. Other overlay planes and compositor effects may be absent. If the cursor plane cannot be read, KMS tries XFixes when available. A cursor that becomes unreadable midstream can temporarily disappear without ending desktop capture.
+
+### Code layout
+
+- `frame/` describes borrowed storage, DMA-BUF identities, synchronization and release. A reference to a descriptor alone does not freeze scanout contents.
+- `pipelines/pipeline.go` registers sources. `path.go` registers processors by input memory type, and `planner.go` matches and opens the path. `session.go` owns pacing, keyframes, bitrate changes and stats. These run in a single capture loop on one locked OS thread.
+- `av/` wraps libavcodec, hardware devices and encoder input pools.
+- `server.go` owns JSON-RPC and properties. `writer.go` handles framed media and backpressure.
 
 ## Building
 
-Needs a C compiler and the libavcodec, libavutil and libswscale dev packages (found with pkg-config).
+Needs a C compiler and development packages for libavcodec, libavutil and libswscale. Linux also links libva and PipeWire and uses the system PipeWire and SPA headers. GStreamer is optional for the Mutter fallback.
 
 ```sh
-sudo apt install build-essential pkg-config libavcodec-dev libavutil-dev libswscale-dev  # Debian/Ubuntu
+sudo apt install build-essential pkg-config libavcodec-dev libavutil-dev libswscale-dev libva-dev libdrm-dev libpipewire-0.3-dev  # Debian/Ubuntu
 brew install ffmpeg pkg-config                                                         # macOS
 pacman -S mingw-w64-ucrt-x86_64-{gcc,pkgconf,ffmpeg}                                   # Windows, MSYS2 UCRT64
 go build -o captured .
-sudo setcap cap_sys_admin+ep captured  # for kms_nvidia, same as Sunshine's KMS capture
+sudo setcap cap_sys_admin+ep captured  # optional, for trusted KMS installations only
 ./captured --list                      # every pipeline, whether it works here, and its displays
 ```
 
@@ -55,6 +74,7 @@ Settable properties:
 | `pipeline` | `auto` | a pipeline name, or `auto` for the best one that works |
 | `display` | `0` | display id from `list` |
 | `video.codec` | `h264` | `h264`, `hevc`, `av1` |
+| `video.processor` | `auto` | `cpu`, `opengl`, `vaapi`, `d3d11` or `videotoolbox`. An unavailable explicit choice fails startup. |
 | `video.encoder` | `auto` | a libav encoder name (`h264_nvenc`, `hevc_vaapi`, `libx264`, ...). `auto` tries hardware first |
 | `video.hw_device` | `""` | hardware device for encoders that take one. For VAAPI this is a DRM render node (`/dev/dri/renderD128`); empty tries each `/dev/dri/renderD*` and then libav's default. For NVENC this is the CUDA GPU index |
 | `video.fps` | `60` | |
@@ -65,15 +85,24 @@ Settable properties:
 | `video.options` | `{}` | extra libav encoder options |
 | `video.keyframe` | | set to `true` to force a keyframe on the next frame |
 
-Changing anything except bitrate and keyframe while streaming restarts the stream. `audio.*` keys are reserved and return an error for now.
+Changing anything except bitrate and keyframe while streaming restarts the stream. The server checks that an explicit encoder implements the requested codec before applying any properties. `audio.*` keys are reserved and return an error for now.
 
-Read-only: `version`, `state`, `video.active_pipeline`, `video.active_encoder`, `video.hw` (the hardware frame type, empty for system memory), `video.size`, and `stats.fps`, `stats.frames`, `stats.bitrate`, `stats.capture_avg_ms`, `stats.encode_avg_ms`, `stats.encode_max_ms`, `stats.dropped`, `stats.error`.
+Read-only properties include `video.active_path`, `version`, `state`, `video.active_pipeline`, `video.active_encoder`, `video.hw` (the hardware frame type, empty for system memory), `video.size`, and `stats.fps`, `stats.frames`, `stats.bitrate`, `stats.capture_avg_ms`, `stats.encode_avg_ms`, `stats.encode_max_ms`, `stats.dropped`, `stats.error`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"start","params":{"video.encoder":"h264_nvenc","video.width":1920,"video.height":1080}}
 {"jsonrpc":"2.0","id":2,"method":"set","params":{"video.bitrate":4000000}}
 {"jsonrpc":"2.0","id":3,"method":"get","params":["stats.fps","stats.encode_avg_ms"]}
 ```
+
+### Inspect a running path
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"start","params":{"pipeline":"kms","video.processor":"auto","video.encoder":"auto"}}
+{"jsonrpc":"2.0","id":2,"method":"get","params":["video.active_pipeline","video.active_path","video.hw","video.size"]}
+```
+
+`video.active_path` is null when idle. During capture it reports the source, input memory and format, input dimensions, processor, transfer, encoder and any selected devices. `fallbacks` contains errors from earlier attempts. `gpu_copies` counts explicit full-frame copies for a fresh image, excluding transforms and driver-internal work. `cpu_readback` indicates a full image read into CPU memory. Both are properties of the selected path, not hardware counters.
 
 ## Media
 
@@ -91,3 +120,17 @@ If the reader falls behind and the queue fills, packets are dropped until the ne
 ## Bench
 
 `go run ./cmd/capbench -captured ./captured -duration 10s -set video.encoder=h264_nvenc` spawns captured, streams, and prints fps, packet gaps, bitrate, keyframes, captured's own stats and its CPU use. `-o out.h264` keeps the bitstream and `-bitrate-at 5s=2000000` changes the bitrate mid run.
+
+## Testing
+
+```sh
+go vet ./...
+go test ./...
+CAPTURED_TEST_XVFB=1 xvfb-run -a -s '-screen 0 320x240x24 -noreset' go test -race ./...
+scripts/test-pipewire.sh
+CAPTURED_TEST_GPU=1 go test ./pipelines -run TestGLOverlayComposite -count=1 -v
+```
+
+The Xvfb restart test needs MIT-SHM and libx264. The PipeWire script creates a private graph with fixed-rate and variable-rate red test patterns. It needs PipeWire tools, WirePlumber, dbus-run-session, jq and GStreamer tools with the base, good and PipeWire plugins. The GL test needs a usable DRM render node. A passing overlay test does not exercise DMA-BUF import or CUDA interop.
+
+On real displays, test native and scaled output, move the cursor over all four edges, request a keyframe while idle and stop and restart the session. Check `video.active_path` for the expected transfer and inspect a decoded recording for geometry, cursor placement and colors.

@@ -7,7 +7,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
+
+	"distancedesktop/captured/av"
+	"distancedesktop/captured/frame"
 )
 
 func TestX11ProbeUnavailable(t *testing.T) {
@@ -96,5 +100,51 @@ func TestX11Capture(t *testing.T) {
 	}
 	if _, err := (x11XShm{}).Start(context.Background(), 1, Config{}); err == nil {
 		t.Fatal("accepted unknown display")
+	}
+}
+
+// CAPTURED_TEST_XVFB=1 xvfb-run -a -s '-screen 0 320x240x24 -noreset' go test ./pipelines -run TestX11SHMRestart -count=1
+func TestX11SHMRestart(t *testing.T) {
+	if os.Getenv("CAPTURED_TEST_XVFB") != "1" {
+		t.Skip("requires Xvfb with MIT-SHM and libx264")
+	}
+	for i := 0; i < 20; i++ {
+		g, err := openX11()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := make([]byte, g.w*g.h*4)
+		desc := g.describe()
+		err = g.grab(dst)
+		attached := g.attached
+		g.close()
+		if err != nil || !attached || dst[3] != 255 {
+			t.Fatalf("cycle %d: SHM=%v grab=%v alpha=%d", i, attached, err, dst[3])
+		}
+		if desc.Source != "x11_xshm" || desc.Memory != frame.CPU || desc.Format != "BGRA" || desc.Width != g.w || desc.Height != g.h || desc.EmbeddedCursor != g.xfixes {
+			t.Fatalf("description = %+v", desc)
+		}
+		packets := make(chan struct{}, 1)
+		s, err := (x11XShm{}).Start(t.Context(), 0, Config{Encoder: "libx264", Preset: "ultrafast", Sink: func(av.Packet) error {
+			select {
+			case packets <- struct{}{}:
+			default:
+			}
+			return nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-packets:
+		case <-s.Done():
+			t.Fatalf("cycle %d ended early: %+v", i, s.Stats())
+		case <-time.After(5 * time.Second):
+			s.Close()
+			t.Fatalf("cycle %d timed out: %+v", i, s.Stats())
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"distancedesktop/captured/frame"
+
 	"github.com/ebitengine/purego"
 )
 
@@ -262,6 +264,10 @@ func (x11XShm) Start(ctx context.Context, displayID uint32, cfg Config) (Session
 		return nil, fmt.Errorf("display %d not found (1 available)", displayID)
 	}
 	return startSession(ctx, func() (grabber, error) { return openX11() }, cfg, true)
+}
+
+func (g *x11Grabber) describe() frame.Description {
+	return frame.Description{Source: x11XShm{}.Name(), Memory: frame.CPU, Format: "BGRA", Width: g.w, Height: g.h, EmbeddedCursor: g.xfixes}
 }
 
 func (g *x11Grabber) size() (int, int) { return g.w, g.h }

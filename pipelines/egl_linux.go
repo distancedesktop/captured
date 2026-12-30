@@ -8,6 +8,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"distancedesktop/captured/frame"
 	"github.com/ebitengine/purego"
 )
 
@@ -24,6 +25,7 @@ const (
 	eglLinuxDmaBuf         = 0x3270
 	eglLinuxDrmFourcc      = 0x3271
 	eglImagePreserved      = 0x30D2
+	glRenderer             = 0x1F01
 	glTexture2D            = 0x0DE1
 	glFramebuffer          = 0x8D40
 	glColorAttachment0     = 0x8CE0
@@ -96,8 +98,10 @@ var (
 	glBindFramebuffer            func(target, id uint32)
 	glFramebufferTexture2D       func(target, attach, textarget, tex uint32, level int32)
 	glCheckFramebufferStatus     func(target uint32) uint32
+	glFinish                     func()
 	glPixelStorei                func(name uint32, v int32)
 	glReadPixels                 func(x, y, w, h int32, format, typ uint32, px unsafe.Pointer)
+	glGetString                  func(uint32) string
 	glGetError                   func() uint32
 	glBlitFramebuffer            func(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1 int32, mask, filter uint32)
 	glTexStorage2D               func(target uint32, levels int32, format uint32, w, h int32)
@@ -189,8 +193,10 @@ func loadEGL() error {
 		purego.RegisterLibFunc(&glBindFramebuffer, gles, "glBindFramebuffer")
 		purego.RegisterLibFunc(&glFramebufferTexture2D, gles, "glFramebufferTexture2D")
 		purego.RegisterLibFunc(&glCheckFramebufferStatus, gles, "glCheckFramebufferStatus")
+		purego.RegisterLibFunc(&glFinish, gles, "glFinish")
 		purego.RegisterLibFunc(&glPixelStorei, gles, "glPixelStorei")
 		purego.RegisterLibFunc(&glReadPixels, gles, "glReadPixels")
+		purego.RegisterLibFunc(&glGetString, gles, "glGetString")
 		purego.RegisterLibFunc(&glGetError, gles, "glGetError")
 		purego.RegisterLibFunc(&glBlitFramebuffer, gles, "glBlitFramebuffer")
 		purego.RegisterLibFunc(&glTexStorage2D, gles, "glTexStorage2D")
@@ -276,29 +282,25 @@ func newEGLGPU(renderFD int) (*eglGPU, error) {
 	return g, nil
 }
 
-// importFB wraps a scanout framebuffer as an EGLImage. The dma-buf fds can be
-// closed afterwards; the image holds its own reference.
-func (g *eglGPU) importFB(fb drmModeFB2, fds [4]int) (uintptr, error) {
+// EGL retains the imported storage independently of the borrowed descriptors.
+func (g *eglGPU) importDMA(fb *frame.DMA) (uintptr, error) {
 	attrs := []int32{
 		eglWidth, int32(fb.Width),
 		eglHeight, int32(fb.Height),
-		eglLinuxDrmFourcc, int32(fb.PixelFormat),
+		eglLinuxDrmFourcc, int32(fb.FourCC),
 		eglImagePreserved, 1,
 	}
-	for i := 0; i < 4; i++ {
-		if fds[i] < 0 {
-			continue
-		}
+	for i, plane := range fb.Planes {
 		a := eglPlaneAttrs[i]
-		attrs = append(attrs, a[0], int32(fds[i]), a[1], int32(fb.Offsets[i]), a[2], int32(fb.Pitches[i]))
-		if fb.Flags&drmFbModifiers != 0 {
+		attrs = append(attrs, a[0], int32(plane.FD), a[1], int32(plane.Offset), a[2], int32(plane.Stride))
+		if fb.HasModifier {
 			attrs = append(attrs, a[3], int32(uint32(fb.Modifier)), a[4], int32(uint32(fb.Modifier>>32)))
 		}
 	}
 	attrs = append(attrs, eglNone)
 	img := eglCreateImageKHR(g.dpy, 0, eglLinuxDmaBuf, 0, &attrs[0])
 	if img == 0 {
-		return 0, fmt.Errorf("eglCreateImage(dma-buf, fourcc 0x%x, modifier 0x%x) failed: 0x%x", fb.PixelFormat, fb.Modifier, eglGetError())
+		return 0, fmt.Errorf("eglCreateImage(dma-buf, fourcc 0x%x, modifier 0x%x) failed: 0x%x", fb.FourCC, fb.Modifier, eglGetError())
 	}
 	return img, nil
 }
@@ -317,7 +319,7 @@ func (g *eglGPU) destroy() {
 }
 
 const overlayVertexShader = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 position;
 uniform vec2 targetSize;
 uniform vec2 cursorPos;
@@ -330,7 +332,7 @@ void main() {
 }`
 
 const overlayFragmentShader = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 texUV;
 uniform sampler2D cursorTex;
 out vec4 outColor;
